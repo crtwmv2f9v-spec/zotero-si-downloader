@@ -1086,15 +1086,19 @@
     };
   }
 
+  const SI_FILENAME_RE =
+    /(?:supporting|supplementary|supplemental|supp(?:mat|info|data)|[-_.]si[-_.]?\d+|[-_.]si\.(?:pdf|docx?|rtf)$|-sup-\d+|moesm\d*_esm|-mmc\d+|[-_.]esm\.(?:pdf|docx?|rtf)$|[-_.]esi\.(?:pdf|docx?|rtf)$|[-_.]sm\.(?:pdf|docx?|rtf)$)/i;
+
   function isLikelySIChild(att) {
     const title = att.getField?.("title") || "";
     const url = att.getField?.("url") || "";
     const fn = att.attachmentFilename || "";
-    return (
-      SI_TEXT_RE.test(`${title} ${fn}`) ||
-      SI_URL_RE.test(`${url} ${fn}`) ||
-      /^(?:SI|ESI|Supporting Information|Supplementary Information)\b/i.test(title)
-    );
+    if (/^Supporting Information\s+[—-]/i.test(title)) return true;
+    if (/^(?:SI|ESI|Supporting Information|Supplementary Information)\b/i.test(title)) return true;
+    if (SI_TEXT_RE.test(title)) return true;
+    if (url && SI_URL_RE.test(url)) return true;
+    if (fn && SI_FILENAME_RE.test(fn)) return true;
+    return false;
   }
 
   async function locateMainAttachmentDirectory(parentItem) {
@@ -1103,8 +1107,11 @@
     const candidates = [];
 
     for (const att of atts) {
-      if (!att?.isAttachment?.()) continue;
-      if (att.attachmentLinkMode === Zotero.Attachments.LINK_MODE_LINKED_URL) continue;
+      if (!att?.isAttachment?.() || att.deleted) continue;
+      // Only link SI into the same folder when the main attachment itself is a user-managed linked file (e.g. ZotFile/Attanger).
+      // Never write linked files into Zotero's internal storage/<KEY>/ directory of an imported attachment,
+      // because deleting/replacing the main attachment wipes that directory and breaks synced links.
+      if (att.attachmentLinkMode !== Zotero.Attachments.LINK_MODE_LINKED_FILE) continue;
       if (isLikelySIChild(att)) continue;
       let p = "";
       try {
@@ -1122,12 +1129,6 @@
       let score = 0;
       if (ct === "application/pdf" || /\.pdf$/i.test(fn)) score += 100;
       if (/full[\s_-]*text|article[\s_-]*pdf|publisher[\s_-]*pdf|正文/i.test(`${title} ${fn}`)) score += 40;
-      if (
-        att.attachmentLinkMode === Zotero.Attachments.LINK_MODE_IMPORTED_URL ||
-        att.attachmentLinkMode === Zotero.Attachments.LINK_MODE_IMPORTED_FILE
-      ) {
-        score += 10;
-      }
       candidates.push({ att, path: p, score });
     }
 
@@ -1180,21 +1181,42 @@
     return { urls, filenames, siFilenames, hashes };
   }
 
-  async function uniquePathInDirectory(directory, requestedFilename) {
-    const safeName = ensurePDFExtension(requestedFilename);
-    const stem = safeName.slice(0, -4);
-    let candidatePath = PathUtils.join(directory, safeName);
-    if (!(await IOUtils.exists(candidatePath))) {
-      return { path: candidatePath, filename: safeName };
-    }
-    for (let i = 2; i <= 999; i++) {
-      const fn = `${stem} (${i}).pdf`;
-      candidatePath = PathUtils.join(directory, fn);
-      if (!(await IOUtils.exists(candidatePath))) {
+  function isFileExistsError(err) {
+    const name = String(err?.name || "");
+    const msg = String(err?.message || err || "");
+    return (
+      name === "NoModificationAllowedError" ||
+      name === "InvalidAccessError" ||
+      /already exists|EEXIST/i.test(msg)
+    );
+  }
+
+  async function writeUniqueFileInDirectory(directory, requestedFilename, bytes, { forcePDFExt = false } = {}) {
+    const safeName = forcePDFExt ? ensurePDFExtension(requestedFilename) : sanitizeLocalFilename(requestedFilename);
+    const ext = extensionFromName(safeName);
+    const suffix = ext ? `.${ext}` : "";
+    const stem = suffix ? safeName.slice(0, -suffix.length) : safeName;
+
+    for (let i = 1; i <= 999; i++) {
+      const fn = i === 1 ? safeName : `${stem} (${i})${suffix}`;
+      const candidatePath = PathUtils.join(directory, fn);
+      try {
+        await IOUtils.write(candidatePath, bytes, { mode: "create" });
         return { path: candidatePath, filename: fn };
+      } catch (err) {
+        if (isFileExistsError(err)) continue;
+        throw err;
       }
     }
     throw new Error(`无法生成唯一文件名：${safeName}`);
+  }
+
+  function isLibraryFilesEditable(parentItem) {
+    try {
+      const lib = Zotero.Libraries.get(parentItem.libraryID);
+      if (lib && lib.filesEditable === false) return false;
+    } catch (_) {}
+    return true;
   }
 
   async function saveBytesAndAttachPDF(parentItem, bytes, rawFilename, sourceURL, existing, destination) {
@@ -1215,12 +1237,11 @@
       return { skipped: true, filename: desiredName };
     }
 
-    // Mode A: Same physical folder as main PDF (linked attachment)
+    // Mode A: Same physical folder as main PDF (only when main PDF is a linked file in user library)
     const lib = Zotero.Libraries.get(parentItem.libraryID);
     const canLinkFiles = lib ? lib.libraryType === "user" : true;
     if (destination?.directory && canLinkFiles) {
-      const out = await uniquePathInDirectory(destination.directory, desiredName);
-      await IOUtils.write(out.path, bytes);
+      const out = await writeUniqueFileInDirectory(destination.directory, desiredName, bytes, { forcePDFExt: true });
       try {
         await Zotero.File.setNormalFilePermissions(out.path);
       } catch (_) {}
@@ -1255,12 +1276,12 @@
       return { success: true, filename: out.filename, path: out.path, linked: true, attachmentID: att?.id };
     }
 
-    // Mode B: Fallback when item has no local main PDF yet — import as Zotero stored attachment
+    // Mode B: Default / fallback — import as Zotero-managed stored attachment
     const tmpDir = await IOUtils.createUniqueDirectory(Zotero.getTempDirectory().path, "si-pdf-");
     const safeName = ensurePDFExtension(desiredName);
     const tmpPath = PathUtils.join(tmpDir, safeName);
     try {
-      await IOUtils.write(tmpPath, bytes);
+      await IOUtils.write(tmpPath, bytes, { mode: "create" });
       const att = await Zotero.Attachments.importFromFile({
         file: tmpPath,
         libraryID: parentItem.libraryID,
@@ -1300,6 +1321,7 @@
         return res;
       }
       // Fallback if LibreOffice is unavailable: attach the Word file directly so user never loses SI
+      const cleanURLKey = normalizeEscapes(sourceURL || "").replace(/#.*$/, "");
       const ext = WORD_EXT_SET.has(extensionFromName(rawFilename)) ? extensionFromName(rawFilename) : "docx";
       const safeWordName = sanitizeLocalFilename(
         /\.(?:docx?|rtf)$/i.test(rawFilename || "") ? rawFilename : `${rawFilename || "Supporting_Information"}.${ext}`
@@ -1314,19 +1336,72 @@
       if (hash && existing.hashes.has(hash)) {
         return { skipped: true, filename: safeWordName };
       }
-      if (destination?.directory) {
-        const wordPath = PathUtils.join(destination.directory, safeWordName);
-        await IOUtils.write(wordPath, bytes);
-        const att = await Zotero.Attachments.linkFromFile({
-          file: wordPath,
+
+      const lib = Zotero.Libraries.get(parentItem.libraryID);
+      const canLinkFiles = lib ? lib.libraryType === "user" : true;
+      if (destination?.directory && canLinkFiles) {
+        const out = await writeUniqueFileInDirectory(destination.directory, safeWordName, bytes);
+        try {
+          await Zotero.File.setNormalFilePermissions(out.path);
+        } catch (_) {}
+
+        let att;
+        try {
+          att = await Zotero.Attachments.linkFromFile({
+            file: out.path,
+            parentItemID: parentItem.id,
+            contentType: mime,
+            title: `Supporting Information — ${out.filename}`,
+          });
+        } catch (err) {
+          await IOUtils.remove(out.path, { ignoreAbsent: true }).catch(() => {});
+          await cleanAppleDouble(out.path);
+          throw err;
+        }
+
+        if (sourceURL && att) {
+          try {
+            att.setField("url", sourceURL);
+            att.setField("accessDate", "CURRENT_TIMESTAMP");
+            await att.saveTx();
+          } catch (_) {}
+        }
+        await cleanAppleDouble(out.path);
+        if (cleanURLKey) existing.urls.add(cleanURLKey);
+        if (hash) existing.hashes.add(hash);
+        existing.filenames.add(out.filename.toLowerCase());
+        existing.siFilenames?.add(out.filename.toLowerCase());
+        return { success: true, filename: out.filename, path: out.path, linked: true, attachmentID: att?.id };
+      }
+
+      // Mode B: Import Word SI as Zotero-managed stored attachment (preserving original Word extension)
+      const tmpDir = await IOUtils.createUniqueDirectory(Zotero.getTempDirectory().path, "si-word-");
+      const tmpPath = PathUtils.join(tmpDir, safeWordName);
+      try {
+        await IOUtils.write(tmpPath, bytes, { mode: "create" });
+        const att = await Zotero.Attachments.importFromFile({
+          file: tmpPath,
+          libraryID: parentItem.libraryID,
           parentItemID: parentItem.id,
           contentType: mime,
           title: `Supporting Information — ${safeWordName}`,
         });
-        await cleanAppleDouble(wordPath);
+        if (sourceURL && att) {
+          try {
+            att.setField("url", sourceURL);
+            att.setField("accessDate", "CURRENT_TIMESTAMP");
+            await att.saveTx();
+          } catch (_) {}
+        }
+        const storedPath = await att?.getFilePathAsync?.();
+        if (storedPath) await cleanAppleDouble(storedPath);
+        if (cleanURLKey) existing.urls.add(cleanURLKey);
         if (hash) existing.hashes.add(hash);
         existing.filenames.add(safeWordName.toLowerCase());
-        return { success: true, filename: safeWordName, path: wordPath, linked: true, attachmentID: att?.id };
+        existing.siFilenames?.add(safeWordName.toLowerCase());
+        return { success: true, filename: safeWordName, path: storedPath || "", linked: false, attachmentID: att?.id };
+      } finally {
+        await IOUtils.remove(tmpDir, { recursive: true, ignoreAbsent: true }).catch(() => {});
       }
     }
     return { success: false, notPDF: true };
@@ -1401,24 +1476,38 @@
       return { skipped: true, filename: tentativePDFName };
     }
 
+    let bin;
     try {
-      const bin = await httpBinary(candidate.url, candidate.referrer || parentItem.getField("url") || "");
-      if (bin.status === 404 || bin.status === 410) {
-        return { success: false, authBlocked: false, status: bin.status };
-      }
+      bin = await httpBinary(candidate.url, candidate.referrer || parentItem.getField("url") || "");
+    } catch (err) {
+      const status = err?.status || err?.responseStatus || 0;
+      const authBlocked = status === 401 || status === 403 || status === 407 || status === 429 || status === 503;
+      return {
+        success: false,
+        authBlocked,
+        networkError: status === 0,
+        status,
+        error: String(err?.message || err),
+      };
+    }
 
-      const dispName = parseFilenameFromDisposition(bin.contentDisposition);
-      const finalName = dispName || filenameFromURL(bin.finalURL, rawCandName);
-      const finalExt = extensionFromName(finalName);
+    if (bin.status === 404 || bin.status === 410) {
+      return { success: false, authBlocked: false, status: bin.status };
+    }
 
-      // Note: .docx IS a ZIP container (PK\x03\x04)! Distinguish .docx from .zip archive by extension & MIME!
-      const isWordFile =
-        WORD_EXT_SET.has(finalExt) ||
-        WORD_EXT_SET.has(candidate.ext) ||
-        bin.contentType.includes("word") ||
-        bin.contentType.includes("officedocument.wordprocessingml") ||
-        bin.contentType === "application/rtf";
+    const dispName = parseFilenameFromDisposition(bin.contentDisposition);
+    const finalName = dispName || filenameFromURL(bin.finalURL, rawCandName);
+    const finalExt = extensionFromName(finalName);
 
+    // Note: .docx IS a ZIP container (PK\x03\x04)! Distinguish .docx from .zip archive by extension & MIME!
+    const isWordFile =
+      WORD_EXT_SET.has(finalExt) ||
+      WORD_EXT_SET.has(candidate.ext) ||
+      bin.contentType.includes("word") ||
+      bin.contentType.includes("officedocument.wordprocessingml") ||
+      bin.contentType === "application/rtf";
+
+    try {
       if (hasPDFMagic(bin.bytes)) {
         return await saveBytesAndAttachPDF(parentItem, bin.bytes, finalName, candidate.url, existing, destination);
       }
@@ -1432,34 +1521,33 @@
           return await extractPDFsFromZipBytes(parentItem, bin.bytes, candidate.url, existing, destination);
         }
       }
-
-      // Received HTML or non-document response (e.g. Cloudflare / institutional login redirect!)
-      const previewText = new TextDecoder("utf-8", { fatal: false }).decode(bin.bytes.slice(0, 16384));
-      const challenged =
-        bin.status === 401 ||
-        bin.status === 403 ||
-        bin.status === 407 ||
-        bin.status === 429 ||
-        bin.status === 503 ||
-        (bin.status === 200 && bin.contentType.includes("html")) ||
-        isChallengeText("", previewText) ||
-        LOGIN_GATE_RE.test(previewText);
-      return {
-        success: false,
-        authBlocked: challenged,
-        status: bin.status,
-        finalURL: bin.finalURL || candidate.url,
-      };
     } catch (err) {
-      const status = err?.status || err?.responseStatus || 0;
-      const authBlocked = status === 401 || status === 403 || status === 407 || status === 429 || status === 503 || status === 0;
+      Zotero.logError(err);
       return {
         success: false,
-        authBlocked,
-        status,
+        authBlocked: false,
+        saveError: true,
         error: String(err?.message || err),
       };
     }
+
+    // Received HTML or non-document response (e.g. Cloudflare / institutional login redirect!)
+    const previewText = new TextDecoder("utf-8", { fatal: false }).decode(bin.bytes.slice(0, 16384));
+    const challenged =
+      bin.status === 401 ||
+      bin.status === 403 ||
+      bin.status === 407 ||
+      bin.status === 429 ||
+      bin.status === 503 ||
+      (bin.status === 200 && bin.contentType.includes("html")) ||
+      isChallengeText("", previewText) ||
+      LOGIN_GATE_RE.test(previewText);
+    return {
+      success: false,
+      authBlocked: challenged,
+      status: bin.status,
+      finalURL: bin.finalURL || candidate.url,
+    };
   }
 
   async function openInteractiveAuthDialog(parentItem, context) {
@@ -1528,9 +1616,7 @@
               if (zres.downloaded > 0) {
                 this.downloadedCount += zres.downloaded;
                 downloadedNames.push(...zres.names);
-                if (opts.moveFromDownloads) {
-                  await IOUtils.remove(filePath, { ignoreAbsent: true }).catch(() => {});
-                }
+                // Never delete the source ZIP: it may contain non-PDF scientific data (.xlsx, .cif, videos, etc.).
                 return { success: true, filename: zres.names.join("；") };
               }
               return { skipped: zres.skipped > 0, filename: leaf };
@@ -1546,9 +1632,6 @@
             if (res.success) {
               this.downloadedCount++;
               downloadedNames.push(res.filename);
-              if (opts.moveFromDownloads && res.path && res.path !== filePath) {
-                await IOUtils.remove(filePath, { ignoreAbsent: true }).catch(() => {});
-              }
             }
             return res;
           });
@@ -1879,6 +1962,9 @@
   async function processParentItem(parentItem, options = {}) {
     const title = parentItem.getField("title") || "未命名文献";
     const shortTitle = title.length > 56 ? `${title.slice(0, 53)}…` : title;
+    if (!isLibraryFilesEditable(parentItem)) {
+      return { status: "error", downloaded: 0, message: `✗ 当前文献所在文库不支持写入附件：${shortTitle}` };
+    }
     const doi = getDOI(parentItem);
     const originalURL = parentItem.getField("url") || "";
     const publisher = detectPublisher(parentItem, doi, originalURL);
@@ -1929,10 +2015,10 @@
           if (collector.candidates.some((c) => !c.landing)) break;
         } catch (err) {
           const st = err?.status || err?.responseStatus || 0;
-          if (st === 401 || st === 403 || st === 407 || st === 429 || st === 503 || st === 0) {
+          if (st === 401 || st === 403 || st === 407 || st === 429 || st === 503) {
             authTriggered = true;
             authTriggerURL = u;
-            authReason = `访问 ${publisher} 页面触发认证拦截（HTTP ${st || "受限"}），请在下方完成人工验证。`;
+            authReason = `访问 ${publisher} 页面触发认证拦截（HTTP ${st}），请在下方完成人工验证。`;
           }
           log(`Landing fetch failed ${u}: ${err}`);
         }
@@ -1976,6 +2062,7 @@
 
     let downloaded = 0;
     let skipped = 0;
+    let saveErrorMsg = "";
     const names = [];
     const blockedCandidates = [];
 
@@ -1986,6 +2073,9 @@
         names.push(res.filename);
       } else if (res.skipped) {
         skipped++;
+      } else if (res.saveError) {
+        saveErrorMsg = res.error || "保存 SI 附件失败";
+        break;
       } else if (res.authBlocked) {
         authTriggered = true;
         blockedCandidates.push(cand);
@@ -1993,6 +2083,14 @@
           authReason = `下载 SI PDF 直链时触发 ${publisher} 认证拦截，请在下方完成人工验证（通过后将自动续传挂载）。`;
         }
       }
+    }
+
+    if (saveErrorMsg && !downloaded) {
+      return {
+        status: "error",
+        downloaded: 0,
+        message: `✗ 保存 SI 附件失败（${saveErrorMsg}）：${shortTitle}`,
+      };
     }
 
     if (!downloaded && !blockedCandidates.length && zipCandidates.length) {
@@ -2367,10 +2465,10 @@
           : Promise.resolve(null),
       ]);
 
-      // EuropePMC / PMC OA
+      // EuropePMC / PMC OA (require exact DOI match to avoid attaching an unrelated paper)
       if (epmcRes.status === "fulfilled" && epmcRes.value) {
         const rows = epmcRes.value?.resultList?.result || [];
-        const match = rows.find((r) => String(r.doi || "").toLowerCase() === doi.toLowerCase()) || rows[0];
+        const match = rows.find((r) => String(r.doi || "").toLowerCase() === doi.toLowerCase());
         if (match?.pmcid && (match.isOpenAccess === "Y" || match.inPMC === "Y")) {
           add(`https://europepmc.org/backend/ptpmcrender.fcgi?accid=${encodeURIComponent(match.pmcid)}&blobtype=pdf`, {
             priority: 92,
@@ -2500,49 +2598,62 @@
   }
 
   async function tryDownloadFulltextCandidateDirect(parentItem, candidate, existing) {
+    let bin;
     try {
-      const bin = await httpBinary(
+      bin = await httpBinary(
         candidate.url,
         candidate.referrer || parentItem.getField("url") || "",
         candidate.headers || null,
         candidate.source === "wiley-tdm" ? 30000 : 18000
       );
-      if (bin.status === 404 || bin.status === 410) {
-        return { success: false, authBlocked: false, status: bin.status };
-      }
-      if (hasPDFMagic(bin.bytes)) {
-        const dispName = parseFilenameFromDisposition(bin.contentDisposition);
-        const fn = dispName || filenameFromURL(bin.finalURL || candidate.url, "article.pdf");
-        const saved = await saveBytesAndAttachMainPDF(parentItem, bin.bytes, fn, candidate.url, existing);
-        if (saved.success) saved.source = candidate.source;
-        return saved;
-      }
-      const previewText = new TextDecoder("utf-8", { fatal: false }).decode(bin.bytes.slice(0, 16384));
-      const challenged =
-        bin.status === 401 ||
-        bin.status === 403 ||
-        bin.status === 407 ||
-        bin.status === 429 ||
-        bin.status === 503 ||
-        (bin.status === 200 && bin.contentType.includes("html")) ||
-        isChallengeText("", previewText) ||
-        LOGIN_GATE_RE.test(previewText);
-      return {
-        success: false,
-        authBlocked: challenged,
-        status: bin.status,
-        finalURL: bin.finalURL || candidate.url,
-      };
     } catch (err) {
       const status = err?.status || err?.responseStatus || 0;
-      const authBlocked = status === 401 || status === 403 || status === 407 || status === 429 || status === 503 || status === 0;
+      const authBlocked = status === 401 || status === 403 || status === 407 || status === 429 || status === 503;
       return {
         success: false,
         authBlocked,
+        networkError: status === 0,
         status,
         error: String(err?.message || err),
       };
     }
+
+    if (bin.status === 404 || bin.status === 410) {
+      return { success: false, authBlocked: false, status: bin.status };
+    }
+    if (hasPDFMagic(bin.bytes)) {
+      const dispName = parseFilenameFromDisposition(bin.contentDisposition);
+      const fn = dispName || filenameFromURL(bin.finalURL || candidate.url, "article.pdf");
+      try {
+        const saved = await saveBytesAndAttachMainPDF(parentItem, bin.bytes, fn, candidate.url, existing);
+        if (saved.success) saved.source = candidate.source;
+        return saved;
+      } catch (err) {
+        Zotero.logError(err);
+        return {
+          success: false,
+          authBlocked: false,
+          saveError: true,
+          error: String(err?.message || err),
+        };
+      }
+    }
+    const previewText = new TextDecoder("utf-8", { fatal: false }).decode(bin.bytes.slice(0, 16384));
+    const challenged =
+      bin.status === 401 ||
+      bin.status === 403 ||
+      bin.status === 407 ||
+      bin.status === 429 ||
+      bin.status === 503 ||
+      (bin.status === 200 && bin.contentType.includes("html")) ||
+      isChallengeText("", previewText) ||
+      LOGIN_GATE_RE.test(previewText);
+    return {
+      success: false,
+      authBlocked: challenged,
+      status: bin.status,
+      finalURL: bin.finalURL || candidate.url,
+    };
   }
 
   function extractFulltextURLsFromHTML(doc, rawHTML, baseURL, publisher, doi, domLinks = []) {
@@ -2697,9 +2808,6 @@
             if (res.success) {
               this.downloadedCount++;
               downloadedNames.push(res.filename);
-              if (opts.moveFromDownloads && res.path && res.path !== filePath) {
-                await IOUtils.remove(filePath, { ignoreAbsent: true }).catch(() => {});
-              }
             }
             return res;
           });
@@ -2910,6 +3018,19 @@
     const originalURL = parentItem.getField("url") || "";
     const publisher = detectPublisher(parentItem, doi, originalURL);
 
+    if (!isLibraryFilesEditable(parentItem)) {
+      return {
+        status: "error",
+        downloaded: 0,
+        itemID: parentItem.id,
+        key: parentItem.key,
+        publisher,
+        doi,
+        title,
+        message: `✗ 当前文献所在文库不支持写入附件：${shortTitle}`,
+      };
+    }
+
     if (!options.forceRedownload) {
       const check = await hasValidMainPDF(parentItem);
       if (check.exists) {
@@ -2944,6 +3065,8 @@
     const existing = await collectExistingState(parentItem);
 
     let authTriggered = false;
+    let saveErrorMsg = "";
+    let networkErrorCount = 0;
     const blockedCandidates = [];
 
     for (const cand of candidates) {
@@ -2975,10 +3098,44 @@
           message: `＝ 已有相同正文 PDF：${shortTitle}`,
         };
       }
+      if (res.saveError) {
+        saveErrorMsg = res.error || "保存正文 PDF 失败";
+        break;
+      }
+      if (res.networkError) {
+        networkErrorCount++;
+      }
       if (res.authBlocked) {
         authTriggered = true;
         if (cand.source !== "wiley-tdm") blockedCandidates.push(cand);
       }
+    }
+
+    if (saveErrorMsg) {
+      return {
+        status: "error",
+        downloaded: 0,
+        itemID: parentItem.id,
+        key: parentItem.key,
+        publisher,
+        doi,
+        title,
+        message: `✗ 保存正文 PDF 失败（${saveErrorMsg}）：${shortTitle}`,
+      };
+    }
+
+    const allCandidatesNetworkFailed = candidates.length > 0 && networkErrorCount === candidates.length && !authTriggered;
+    if (allCandidatesNetworkFailed) {
+      return {
+        status: "error",
+        downloaded: 0,
+        itemID: parentItem.id,
+        key: parentItem.key,
+        publisher,
+        doi,
+        title,
+        message: `✗ 网络连接失败或请求超时，跳过认证弹窗：${shortTitle}`,
+      };
     }
 
     const articleURLs = buildArticleURLs(parentItem, publisher, doi, originalURL);
