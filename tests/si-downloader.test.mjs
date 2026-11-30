@@ -266,27 +266,34 @@ test("isChallengeText flags Cloudflare challenge but preserves real pages contai
 // Documented regression cases for upcoming fixes (marked todo until fixed)
 // ---------------------------------------------------------------------------
 
-test(
-  "regression: isLikelySIChild should not misclassify Silicon (Si) main paper filenames as SI",
-  { todo: "Track for fix/attachment-safety PR: [-_.]si regex currently matches Si element names" },
-  () => {
-    const att = makeAttachment({
-      title: "全文",
-      filename: "Li_2023_Si_nanowire.pdf",
-    });
-    assert.equal(internal.isLikelySIChild(att), false);
-  }
-);
+test("isLikelySIChild distinguishes Silicon (Si) paper filenames from real SI attachments", () => {
+  assert.equal(
+    internal.isLikelySIChild(makeAttachment({ title: "全文", filename: "Li_2023_Si_nanowire.pdf" })),
+    false
+  );
+  assert.equal(
+    internal.isLikelySIChild(makeAttachment({ title: "Full Text PDF", filename: "Wang_2024_Si-C_composite.pdf" })),
+    false
+  );
+  assert.equal(
+    internal.isLikelySIChild(makeAttachment({ title: "Supporting Information — s1.pdf", filename: "s1.pdf" })),
+    true
+  );
+  assert.equal(
+    internal.isLikelySIChild(makeAttachment({ title: "Attachment", filename: "ja1c00001_si_001.pdf" })),
+    true
+  );
+  assert.equal(
+    internal.isLikelySIChild(makeAttachment({ title: "Attachment", filename: "1-s2.0-S0092867423001234-mmc1.pdf" })),
+    true
+  );
+});
 
-test(
-  "regression: buildArticleURLs should map non-PRL APS journals (e.g., PhysRevB -> prb)",
-  { todo: "Fixed in chore/hygiene-and-manifest PR; enable once merged" },
-  () => {
-    const urls = internal.buildArticleURLs(makeItem(), "APS", "10.1103/PhysRevB.109.014501", "");
-    assert.ok(urls.includes("https://journals.aps.org/prb/supplemental/10.1103/PhysRevB.109.014501"));
-    assert.ok(!urls.some((u) => u.includes("/prl/supplemental/")));
-  }
-);
+test("buildArticleURLs maps non-PRL APS journals (e.g., PhysRevB -> prb)", () => {
+  const urls = Array.from(internal.buildArticleURLs(makeItem(), "APS", "10.1103/PhysRevB.109.014501", ""));
+  assert.ok(urls.includes("https://journals.aps.org/prb/supplemental/10.1103/PhysRevB.109.014501"));
+  assert.ok(!urls.some((u) => u.includes("/prl/supplemental/")));
+});
 
 test(
   "regression: isChallengeText should not false-positive on normal article HTML embedding recaptcha",

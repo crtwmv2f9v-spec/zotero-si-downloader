@@ -736,7 +736,7 @@
         btn.classList.add("si-btn-success");
         btn.textContent = "正在监听 ~/Downloads…";
         this.setStatus(
-          `已在系统默认浏览器打开页面。请在浏览器中认证并点击下载${this.kindLabel()}——下载到 ~/Downloads 后本窗口会自动移入当前 Zotero 条目！`,
+          `已在系统默认浏览器打开页面。请在浏览器中认证并点击下载${this.kindLabel()}——下载到 ~/Downloads 后本窗口会自动复制到当前 Zotero 条目（保留原下载文件）！`,
           "ok"
         );
 
@@ -783,7 +783,7 @@
           this.downloadsPendingSizes.delete(filePath);
 
           const res = await this.session.ingestLocalPDFFile?.(filePath, {
-            moveFromDownloads: true,
+            moveFromDownloads: false,
             sourceURL: document.getElementById("si-url-input").value.trim(),
           });
           if (res?.success) {
