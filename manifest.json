@@ -12,7 +12,6 @@
   "applications": {
     "zotero": {
       "id": "zotero-si-downloader@researchtools.local",
-      "update_url": "https://zotero.org/support/plugins/zotero-si-downloader-update.json",
       "strict_min_version": "6.999",
       "strict_max_version": "10.*"
     }
