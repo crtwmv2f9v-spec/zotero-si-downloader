@@ -11,8 +11,28 @@
   const ICON_CHROME_URL = "chrome://zotero-si-downloader/content/icons/si-button.svg";
   const PDF_ICON_CHROME_URL = "chrome://zotero-si-downloader/content/icons/pdf-button.svg";
   const WILEY_TDM_PREF = "extensions.zotero.siDownloader.wileyTdmToken";
+  const UNPAYWALL_EMAIL_PREF = "extensions.zotero.siDownloader.unpaywallEmail";
 
-  const READER_SVG_MARKUP = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20" fill="none"><path fill="currentColor" fill-rule="evenodd" clip-rule="evenodd" d="M4.25 2A1.75 1.75 0 0 0 2.5 3.75v12.5c0 .966.784 1.75 1.75 1.75h5.6a5.5 5.5 0 0 1-.55-1.4H4.25a.35.35 0 0 1-.35-.35V3.75c0-.193.157-.35.35-.35h6.65v3.1c0 .69.56 1.25 1.25 1.25h3.1v1.65c.5.14.972.368 1.4.668V6.19c0-.398-.158-.78-.44-1.06l-3.44-3.44A1.5 1.5 0 0 0 11.71 1.25H4.25V2Zm7.95 1.79L14.66 6.25h-2.46V3.79Z"/><path fill="currentColor" d="M5.2 9.2c0-.66.52-1.12 1.33-1.12.55 0 1.01.2 1.28.56l-.56.45c-.18-.23-.42-.35-.73-.35-.33 0-.54.14-.54.37 0 .25.25.34.69.46.66.18 1.15.42 1.15 1.09 0 .69-.56 1.16-1.41 1.16-.65 0-1.16-.24-1.45-.66l.57-.46c.22.3.52.45.89.45.38 0 .61-.16.61-.41 0-.25-.22-.36-.71-.49-.65-.17-1.12-.41-1.12-1.05Zm3.23-.99h.8v3.5h-.8V8.21Z"/><circle cx="14.75" cy="14.75" r="4.25" fill="#2563EB"/><path d="M14.75 12.35v3.35m0 0-1.45-1.45m1.45 1.45 1.45-1.45M12.95 16.95h3.6" stroke="#FFFFFF" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  const APS_JOURNAL_SLUGS = {
+    physrevlett: "prl",
+    physreva: "pra",
+    physrevb: "prb",
+    physrevc: "prc",
+    physrevd: "prd",
+    physreve: "pre",
+    physrevx: "prx",
+    physrevapplied: "prapplied",
+    physrevmaterials: "prmaterials",
+    physrevfluids: "prfluids",
+    physrevresearch: "prresearch",
+    physrevaccelbeams: "prab",
+    physrevphyseducres: "prper",
+    prxquantum: "prxquantum",
+    prxenergy: "prxenergy",
+    prxlife: "prxlife",
+    revmodphys: "rmp",
+    physrev: "pr",
+  };
 
   const PLAIN_UA_HOSTS = [
     "challenges.cloudflare.com",
@@ -410,7 +430,11 @@
       } else if (publisher === "PNAS") {
         add(`https://www.pnas.org/doi/${doi}`);
       } else if (publisher === "APS") {
-        add(`https://journals.aps.org/prl/supplemental/${doi}`);
+        const apsMatch = doi.match(/^10\.1103\/([A-Za-z]+)\./i);
+        const slug = apsMatch ? APS_JOURNAL_SLUGS[apsMatch[1].toLowerCase()] : "";
+        if (slug) {
+          add(`https://journals.aps.org/${slug}/supplemental/${doi}`);
+        }
       }
       add(`https://doi.org/${doi}`);
     }
@@ -1641,7 +1665,13 @@
           trackedXulWin ||= xulWin;
         },
         onCloseWindow(xulWin) {
-          if (trackedXulWin && xulWin === trackedXulWin) {
+          let isDialogWin = Boolean(trackedXulWin && xulWin === trackedXulWin);
+          if (!isDialogWin && dialogWin) {
+            try {
+              isDialogWin = xulWin?.docShell?.domWindow === dialogWin;
+            } catch (_) {}
+          }
+          if (isDialogWin) {
             finishWithCleanup();
           }
         },
@@ -1654,6 +1684,9 @@
         try {
           Services.wm.removeListener(wmListener);
         } catch (_) {}
+        if (Zotero.SIDownloader?._pendingAuthSession === session) {
+          delete Zotero.SIDownloader._pendingAuthSession;
+        }
         origFinish();
       };
 
@@ -1670,13 +1703,18 @@
       session.wrappedJSObject = session;
       Zotero.SIDownloader._pendingAuthSession = session;
       const ww = Cc["@mozilla.org/embedcomp/window-watcher;1"].getService(Ci.nsIWindowWatcher);
-      dialogWin = ww.openWindow(
-        null,
-        "chrome://zotero-si-downloader/content/auth-dialog.xhtml",
-        "_blank",
-        "chrome,dialog=yes,close=yes,resizable=yes,centerscreen,width=1120,height=780",
-        session
-      );
+      try {
+        dialogWin = ww.openWindow(
+          null,
+          "chrome://zotero-si-downloader/content/auth-dialog.xhtml",
+          "_blank",
+          "chrome,dialog=yes,close=yes,resizable=yes,centerscreen,width=1120,height=780",
+          session
+        );
+      } catch (e) {
+        Zotero.logError(e);
+        finishWithCleanup();
+      }
     });
   }
 
@@ -2008,7 +2046,10 @@
     if (tokenPath) {
       try {
         const dir = PathUtils.parent(tokenPath);
-        if (dir) await IOUtils.makeDirectory(dir, { ignoreExisting: true, createAncestors: true });
+        if (dir) {
+          await IOUtils.makeDirectory(dir, { ignoreExisting: true, createAncestors: true, permissions: 0o700 });
+          await IOUtils.setPermissions?.(dir, 0o700).catch?.(() => {});
+        }
         let doc = {};
         if (await IOUtils.exists(tokenPath)) {
           try {
@@ -2019,7 +2060,16 @@
         }
         if (clean) doc.wiley_tdm_token = clean;
         else delete doc.wiley_tdm_token;
-        await IOUtils.writeUTF8(tokenPath, JSON.stringify(doc, null, 2) + "\n");
+        const payload = JSON.stringify(doc, null, 2) + "\n";
+        const tmpTokenPath = `${tokenPath}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+        try {
+          await IOUtils.writeUTF8(tmpTokenPath, "");
+          await IOUtils.setPermissions?.(tmpTokenPath, 0o600).catch?.(() => {});
+          await IOUtils.writeUTF8(tmpTokenPath, payload);
+          await IOUtils.move(tmpTokenPath, tokenPath);
+        } finally {
+          await IOUtils.remove(tmpTokenPath, { ignoreAbsent: true }).catch(() => {});
+        }
       } catch (e) {
         log(`Save shared token file warning: ${e}`);
       }
@@ -2133,6 +2183,16 @@
     }
   }
 
+  function getUnpaywallEmail() {
+    try {
+      const email = String(Zotero.Prefs.get(UNPAYWALL_EMAIL_PREF, true) || "").trim();
+      if (email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && !/@example\.(?:org|com|net)$/i.test(email)) {
+        return email;
+      }
+    } catch (_) {}
+    return "";
+  }
+
   async function httpJSONQuiet(url, timeoutMs = 8000) {
     try {
       const resp = await Zotero.HTTP.request("GET", url, {
@@ -2143,7 +2203,7 @@
         errorDelayMax: 0,
         headers: {
           Accept: "application/json",
-          "User-Agent": "ResearchChainZotero/2.0 (mailto:research-radar@example.org)",
+          "User-Agent": "zotero-si-downloader/2.0 (https://github.com/crtwmv2f9v-spec/zotero-si-downloader)",
         },
       });
       if ((resp?.status || 0) >= 200 && (resp?.status || 0) < 300) {
@@ -2197,9 +2257,10 @@
       });
     }
 
-    // 3) Parallel metadata lookup: EuropePMC + OpenAlex + Unpaywall
+    // 3) Parallel metadata lookup: EuropePMC + OpenAlex + Unpaywall (only when user email is configured)
     if (doi && !doi.startsWith("10.9999/") && !arxivID) {
       const encDoi = encodeURIComponent(doi);
+      const unpaywallEmail = getUnpaywallEmail();
       const [epmcRes, oaRes, upwRes] = await Promise.allSettled([
         httpJSONQuiet(
           `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(`DOI:"${doi}"`)}&format=json&resultType=core&pageSize=3`,
@@ -2209,7 +2270,9 @@
           `https://api.openalex.org/works/https://doi.org/${encDoi}?select=id,doi,open_access,best_oa_location,locations`,
           7000
         ),
-        httpJSONQuiet(`https://api.unpaywall.org/v2/${encDoi}?email=research-radar@example.org`, 7000),
+        unpaywallEmail
+          ? httpJSONQuiet(`https://api.unpaywall.org/v2/${encDoi}?email=${encodeURIComponent(unpaywallEmail)}`, 7000)
+          : Promise.resolve(null),
       ]);
 
       // EuropePMC / PMC OA
@@ -2680,7 +2743,13 @@
           trackedXulWin ||= xulWin;
         },
         onCloseWindow(xulWin) {
-          if (trackedXulWin && xulWin === trackedXulWin) {
+          let isDialogWin = Boolean(trackedXulWin && xulWin === trackedXulWin);
+          if (!isDialogWin && dialogWin) {
+            try {
+              isDialogWin = xulWin?.docShell?.domWindow === dialogWin;
+            } catch (_) {}
+          }
+          if (isDialogWin) {
             finishWithCleanup();
           }
         },
@@ -2692,6 +2761,9 @@
         try {
           Services.wm.removeListener(wmListener);
         } catch (_) {}
+        if (Zotero.SIDownloader?._pendingAuthSession === session) {
+          delete Zotero.SIDownloader._pendingAuthSession;
+        }
         finish();
       };
 
@@ -2708,13 +2780,18 @@
       session.wrappedJSObject = session;
       Zotero.SIDownloader._pendingAuthSession = session;
       const ww = Cc["@mozilla.org/embedcomp/window-watcher;1"].getService(Ci.nsIWindowWatcher);
-      dialogWin = ww.openWindow(
-        null,
-        "chrome://zotero-si-downloader/content/auth-dialog.xhtml",
-        "_blank",
-        "chrome,dialog=yes,close=yes,resizable=yes,centerscreen,width=1120,height=780",
-        session
-      );
+      try {
+        dialogWin = ww.openWindow(
+          null,
+          "chrome://zotero-si-downloader/content/auth-dialog.xhtml",
+          "_blank",
+          "chrome,dialog=yes,close=yes,resizable=yes,centerscreen,width=1120,height=780",
+          session
+        );
+      } catch (e) {
+        Zotero.logError(e);
+        finishWithCleanup();
+      }
     });
   }
 
@@ -2959,6 +3036,7 @@
   const SIDownloader = {
     running: false,
     registeredMenuIDs: [],
+    _readerToolbarListener: null,
 
     async onStartup() {
       await Promise.all([Zotero.initializationPromise, Zotero.unlockPromise, Zotero.uiReadyPromise]);
@@ -3002,7 +3080,10 @@
       this.registeredMenuIDs = [];
 
       try {
-        Zotero.Reader?.unregisterEventListener?.("renderToolbar", PLUGIN_ID);
+        if (this._readerToolbarListener) {
+          Zotero.Reader?.unregisterEventListener?.("renderToolbar", this._readerToolbarListener);
+          this._readerToolbarListener = null;
+        }
       } catch (_) {}
 
       for (const reader of Zotero.Reader?._readers || []) {
@@ -3123,13 +3204,13 @@
     registerReaderToolbar() {
       if (typeof Zotero.Reader?.registerEventListener !== "function") return;
       try {
-        Zotero.Reader.registerEventListener(
-          "renderToolbar",
-          (event) => {
-            this.injectIntoReaderEvent(event);
-          },
-          PLUGIN_ID
-        );
+        if (this._readerToolbarListener) {
+          Zotero.Reader?.unregisterEventListener?.("renderToolbar", this._readerToolbarListener);
+        }
+        this._readerToolbarListener = (event) => {
+          this.injectIntoReaderEvent(event);
+        };
+        Zotero.Reader.registerEventListener("renderToolbar", this._readerToolbarListener, PLUGIN_ID);
       } catch (e) {
         log(`Reader registerEventListener warning: ${e}`);
       }
@@ -3510,7 +3591,7 @@
       const { collection, items } = resolveCollectionRegularItems(explicitCollection);
       if (!collection) {
         if (!options.silent) {
-          showToast("请先选择一个分类目录", "在左侧目录树中点击目标目录（例如「0. 2026-11-25_文献雷达」）后再运行。", true);
+          showToast("请先选择一个分类目录", "在左侧目录树中点击目标分类目录后再运行。", true);
         }
         return { ok: false, error: "no-collection" };
       }
