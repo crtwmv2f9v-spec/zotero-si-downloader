@@ -465,6 +465,82 @@
     return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) Gecko/20100101 Firefox/140.0";
   }
 
+  let shuttingDown = false;
+  const activeCancellers = new Set();
+
+  function cancelActiveRequests() {
+    for (const cancel of [...activeCancellers]) {
+      try {
+        cancel();
+      } catch (_) {}
+    }
+    activeCancellers.clear();
+  }
+
+  async function trackedHTTPRequest(method, url, options = {}) {
+    if (shuttingDown) {
+      const err = new Error("Plugin shutting down");
+      err.aborted = true;
+      throw err;
+    }
+    let cancelFn = null;
+    const wrappedOpts = {
+      ...options,
+      cancellerReceiver: (fn) => {
+        if (typeof fn !== "function") return;
+        cancelFn = fn;
+        if (shuttingDown) {
+          try {
+            fn();
+          } catch (_) {}
+        } else {
+          activeCancellers.add(fn);
+        }
+      },
+    };
+    try {
+      return await Zotero.HTTP.request(method, url, wrappedOpts);
+    } finally {
+      if (cancelFn) activeCancellers.delete(cancelFn);
+    }
+  }
+
+  function createSerialQueue() {
+    let tail = Promise.resolve();
+    return {
+      run(fn) {
+        const next = tail.then(
+          () => fn(),
+          () => fn()
+        );
+        tail = next.then(
+          () => undefined,
+          () => undefined
+        );
+        return next;
+      },
+      async drain(timeoutMs = 15000) {
+        const win = Zotero.getMainWindow?.();
+        let timer = null;
+        try {
+          await Promise.race([
+            tail,
+            new Promise((resolve) => {
+              if (win?.setTimeout) timer = win.setTimeout(resolve, timeoutMs);
+              else resolve();
+            }),
+          ]);
+        } finally {
+          if (timer != null && win?.clearTimeout) {
+            try {
+              win.clearTimeout(timer);
+            } catch (_) {}
+          }
+        }
+      },
+    };
+  }
+
   async function httpText(url, referrer = "", method = "GET", body = null) {
     const headers = {
       Accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
@@ -483,7 +559,7 @@
       options.body = body;
       options.headers["Content-Type"] = "application/json";
     }
-    const resp = await Zotero.HTTP.request(method, url, options);
+    const resp = await trackedHTTPRequest(method, url, options);
     return {
       text: resp?.responseText ?? (typeof resp?.response === "string" ? resp.response : ""),
       status: resp?.status || 0,
@@ -511,7 +587,7 @@
         if (v != null && String(v).trim()) headers[k] = String(v);
       }
     }
-    const resp = await Zotero.HTTP.request("GET", url, {
+    const resp = await trackedHTTPRequest("GET", url, {
       timeout: timeoutMs > 0 ? timeoutMs : CONFIG.requestTimeout,
       responseType: "arraybuffer",
       followRedirects: true,
@@ -1387,12 +1463,17 @@
   }
 
   async function openInteractiveAuthDialog(parentItem, context) {
+    if (shuttingDown || !Zotero.SIDownloader) {
+      return { downloaded: 0, names: [], directory: "" };
+    }
     const win = Zotero.getMainWindow();
     const destination = await locateMainAttachmentDirectory(parentItem);
     const existing = await collectExistingState(parentItem);
+    const sessionQueue = createSerialQueue();
 
     return await new Promise((resolve) => {
       let resolved = false;
+      let finishing = false;
       const downloadedNames = [];
 
       const finish = () => {
@@ -1417,56 +1498,60 @@
 
         isChallengeSnapshot,
 
-        async ingestCapturedPDF({ bytes, filename, url }) {
-          const freshDest = (await locateMainAttachmentDirectory(parentItem)) || destination;
-          const res = await saveWordFallbackOrPDF(
-            parentItem,
-            bytes,
-            filename || filenameFromURL(url, "Supporting_Information.pdf"),
-            url,
-            existing,
-            freshDest
-          );
-          if (res.success) {
-            this.downloadedCount++;
-            downloadedNames.push(res.filename);
-          }
-          return res;
+        ingestCapturedPDF({ bytes, filename, url }) {
+          return sessionQueue.run(async () => {
+            const freshDest = (await locateMainAttachmentDirectory(parentItem)) || destination;
+            const res = await saveWordFallbackOrPDF(
+              parentItem,
+              bytes,
+              filename || filenameFromURL(url, "Supporting_Information.pdf"),
+              url,
+              existing,
+              freshDest
+            );
+            if (res.success) {
+              this.downloadedCount++;
+              downloadedNames.push(res.filename);
+            }
+            return res;
+          });
         },
 
-        async ingestLocalPDFFile(filePath, opts = {}) {
-          const bytes = await IOUtils.read(filePath);
-          const leaf = PathUtils.filename(filePath);
-          const freshDest = (await locateMainAttachmentDirectory(parentItem)) || destination;
-          let res;
-          if (/\.zip$/i.test(leaf) && bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b) {
-            const zres = await extractPDFsFromZipBytes(parentItem, bytes, opts.sourceURL || "", existing, freshDest);
-            if (zres.downloaded > 0) {
-              this.downloadedCount += zres.downloaded;
-              downloadedNames.push(...zres.names);
-              if (opts.moveFromDownloads) {
+        ingestLocalPDFFile(filePath, opts = {}) {
+          return sessionQueue.run(async () => {
+            const bytes = await IOUtils.read(filePath);
+            const leaf = PathUtils.filename(filePath);
+            const freshDest = (await locateMainAttachmentDirectory(parentItem)) || destination;
+            let res;
+            if (/\.zip$/i.test(leaf) && bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b) {
+              const zres = await extractPDFsFromZipBytes(parentItem, bytes, opts.sourceURL || "", existing, freshDest);
+              if (zres.downloaded > 0) {
+                this.downloadedCount += zres.downloaded;
+                downloadedNames.push(...zres.names);
+                if (opts.moveFromDownloads) {
+                  await IOUtils.remove(filePath, { ignoreAbsent: true }).catch(() => {});
+                }
+                return { success: true, filename: zres.names.join("；") };
+              }
+              return { skipped: zres.skipped > 0, filename: leaf };
+            }
+            res = await saveWordFallbackOrPDF(
+              parentItem,
+              bytes,
+              leaf,
+              opts.sourceURL || "",
+              existing,
+              freshDest
+            );
+            if (res.success) {
+              this.downloadedCount++;
+              downloadedNames.push(res.filename);
+              if (opts.moveFromDownloads && res.path && res.path !== filePath) {
                 await IOUtils.remove(filePath, { ignoreAbsent: true }).catch(() => {});
               }
-              return { success: true, filename: zres.names.join("；") };
             }
-            return { skipped: zres.skipped > 0, filename: leaf };
-          }
-          res = await saveWordFallbackOrPDF(
-            parentItem,
-            bytes,
-            leaf,
-            opts.sourceURL || "",
-            existing,
-            freshDest
-          );
-          if (res.success) {
-            this.downloadedCount++;
-            downloadedNames.push(res.filename);
-            if (opts.moveFromDownloads && res.path && res.path !== filePath) {
-              await IOUtils.remove(filePath, { ignoreAbsent: true }).catch(() => {});
-            }
-          }
-          return res;
+            return res;
+          });
         },
 
         async fetchCandidateViaAuthBrowser(browser, candidate, pageURL) {
@@ -1511,30 +1596,33 @@
           return directRes;
         },
 
-        async tryQueuedCandidatesAfterAuth(browser, snap) {
-          let count = 0;
-          let remaining = 0;
-          const names = [];
-          for (const cand of this.blockedDirectCandidates || []) {
-            const r = await this.fetchCandidateViaAuthBrowser(browser, cand, snap?.url || "");
-            if (r?.success) {
-              count++;
-              this.downloadedCount++;
-              downloadedNames.push(r.filename);
-              names.push(r.filename);
-            } else if (r?.downloaded > 0) {
-              count += r.downloaded;
-              this.downloadedCount += r.downloaded;
-              downloadedNames.push(...(r.names || []));
-              names.push(...(r.names || []));
-            } else if (!r?.skipped) {
-              remaining++;
+        tryQueuedCandidatesAfterAuth(browser, snap) {
+          return sessionQueue.run(async () => {
+            let count = 0;
+            let remaining = 0;
+            const names = [];
+            for (const cand of this.blockedDirectCandidates || []) {
+              const r = await this.fetchCandidateViaAuthBrowser(browser, cand, snap?.url || "");
+              if (r?.success) {
+                count++;
+                this.downloadedCount++;
+                downloadedNames.push(r.filename);
+                names.push(r.filename);
+              } else if (r?.downloaded > 0) {
+                count += r.downloaded;
+                this.downloadedCount += r.downloaded;
+                downloadedNames.push(...(r.names || []));
+                names.push(...(r.names || []));
+              } else if (!r?.skipped) {
+                remaining++;
+              }
             }
-          }
-          return { downloaded: count, names, remaining };
+            return { downloaded: count, names, remaining };
+          });
         },
 
-        async extractAndDownloadFromAuthBrowser(browser, snap) {
+        extractAndDownloadFromAuthBrowser(browser, snap) {
+          return sessionQueue.run(async () => {
           const baseURL = snap?.url || context.initialURL || "";
           const collector = createCollector(baseURL);
           const doc = snap?.html ? parseHTML(snap.html) : null;
@@ -1649,10 +1737,11 @@
             names,
             reason: pdfCandidates.length ? `识别 ${pdfCandidates.length} 个候选，下载失败 ${failed} 个` : "当前页面未检出可转换的 SI PDF / Word 文档",
           };
+          });
         },
 
         onDialogClosed() {
-          finish();
+          finishWithCleanup();
         },
       };
 
@@ -1679,7 +1768,9 @@
       Services.wm.addListener(wmListener);
 
       const origFinish = finish;
-      const finishWithCleanup = () => {
+      const finishWithCleanup = async () => {
+        if (finishing) return;
+        finishing = true;
         win.clearTimeout(safetyTimer);
         try {
           Services.wm.removeListener(wmListener);
@@ -1687,6 +1778,7 @@
         if (Zotero.SIDownloader?._pendingAuthSession === session) {
           delete Zotero.SIDownloader._pendingAuthSession;
         }
+        await sessionQueue.drain(15000);
         origFinish();
       };
 
@@ -2195,7 +2287,7 @@
 
   async function httpJSONQuiet(url, timeoutMs = 8000) {
     try {
-      const resp = await Zotero.HTTP.request("GET", url, {
+      const resp = await trackedHTTPRequest("GET", url, {
         timeout: timeoutMs,
         responseType: "text",
         followRedirects: true,
@@ -2546,11 +2638,16 @@
   }
 
   async function openFulltextInteractiveAuthDialog(parentItem, context) {
+    if (shuttingDown || !Zotero.SIDownloader) {
+      return { downloaded: 0, names: [], stopBatch: true };
+    }
     const win = Zotero.getMainWindow();
     const existing = await collectExistingState(parentItem);
+    const sessionQueue = createSerialQueue();
 
     return await new Promise((resolve) => {
       let resolved = false;
+      let finishing = false;
       const downloadedNames = [];
 
       const session = {
@@ -2569,39 +2666,43 @@
 
         isChallengeSnapshot,
 
-        async ingestCapturedPDF({ bytes, filename, url }) {
-          const res = await saveBytesAndAttachMainPDF(
-            parentItem,
-            bytes,
-            filename || filenameFromURL(url, "article.pdf"),
-            url,
-            existing
-          );
-          if (res.success) {
-            this.downloadedCount++;
-            downloadedNames.push(res.filename);
-          }
-          return res;
+        ingestCapturedPDF({ bytes, filename, url }) {
+          return sessionQueue.run(async () => {
+            const res = await saveBytesAndAttachMainPDF(
+              parentItem,
+              bytes,
+              filename || filenameFromURL(url, "article.pdf"),
+              url,
+              existing
+            );
+            if (res.success) {
+              this.downloadedCount++;
+              downloadedNames.push(res.filename);
+            }
+            return res;
+          });
         },
 
-        async ingestLocalPDFFile(filePath, opts = {}) {
-          const bytes = await IOUtils.read(filePath);
-          const leaf = PathUtils.filename(filePath);
-          const res = await saveBytesAndAttachMainPDF(
-            parentItem,
-            bytes,
-            leaf,
-            opts.sourceURL || "",
-            existing
-          );
-          if (res.success) {
-            this.downloadedCount++;
-            downloadedNames.push(res.filename);
-            if (opts.moveFromDownloads && res.path && res.path !== filePath) {
-              await IOUtils.remove(filePath, { ignoreAbsent: true }).catch(() => {});
+        ingestLocalPDFFile(filePath, opts = {}) {
+          return sessionQueue.run(async () => {
+            const bytes = await IOUtils.read(filePath);
+            const leaf = PathUtils.filename(filePath);
+            const res = await saveBytesAndAttachMainPDF(
+              parentItem,
+              bytes,
+              leaf,
+              opts.sourceURL || "",
+              existing
+            );
+            if (res.success) {
+              this.downloadedCount++;
+              downloadedNames.push(res.filename);
+              if (opts.moveFromDownloads && res.path && res.path !== filePath) {
+                await IOUtils.remove(filePath, { ignoreAbsent: true }).catch(() => {});
+              }
             }
-          }
-          return res;
+            return res;
+          });
         },
 
         async fetchCandidateViaAuthBrowser(browser, candidate, pageURL) {
@@ -2641,23 +2742,26 @@
           );
         },
 
-        async tryQueuedCandidatesAfterAuth(browser, snap) {
-          for (const cand of this.blockedDirectCandidates || []) {
-            if (cand.source === "wiley-tdm") continue;
-            const r = await this.fetchCandidateViaAuthBrowser(browser, cand, snap?.url || "");
-            if (r?.success) {
-              this.downloadedCount++;
-              downloadedNames.push(r.filename);
-              return { downloaded: 1, names: [r.filename], remaining: 0 };
+        tryQueuedCandidatesAfterAuth(browser, snap) {
+          return sessionQueue.run(async () => {
+            for (const cand of this.blockedDirectCandidates || []) {
+              if (cand.source === "wiley-tdm") continue;
+              const r = await this.fetchCandidateViaAuthBrowser(browser, cand, snap?.url || "");
+              if (r?.success) {
+                this.downloadedCount++;
+                downloadedNames.push(r.filename);
+                return { downloaded: 1, names: [r.filename], remaining: 0 };
+              }
+              if (r?.skipped) {
+                return { downloaded: 0, skipped: 1, names: [r.filename], remaining: 0 };
+              }
             }
-            if (r?.skipped) {
-              return { downloaded: 0, skipped: 1, names: [r.filename], remaining: 0 };
-            }
-          }
-          return { downloaded: 0, names: [], remaining: 1 };
+            return { downloaded: 0, names: [], remaining: 1 };
+          });
         },
 
-        async extractAndDownloadFromAuthBrowser(browser, snap) {
+        extractAndDownloadFromAuthBrowser(browser, snap) {
+          return sessionQueue.run(async () => {
           const baseURL = snap?.url || context.initialURL || "";
           const doc = snap?.html ? parseHTML(snap.html) : null;
           const extracted = extractFulltextURLsFromHTML(
@@ -2717,6 +2821,7 @@
             names: [],
             reason: merged.length ? `尝试 ${merged.length} 个候选链接均被拦截` : "未在当前页面识别到正文 PDF 链接",
           };
+          });
         },
 
         onDialogClosed() {
@@ -2730,7 +2835,7 @@
         resolve({
           downloaded: downloadedNames.length,
           names: downloadedNames,
-          stopBatch: Boolean(session.stopBatchRequested),
+          stopBatch: Boolean(session.stopBatchRequested || shuttingDown),
         });
       };
 
@@ -2756,7 +2861,9 @@
       };
       Services.wm.addListener(wmListener);
 
-      const finishWithCleanup = () => {
+      const finishWithCleanup = async () => {
+        if (finishing) return;
+        finishing = true;
         win.clearTimeout(safetyTimer);
         try {
           Services.wm.removeListener(wmListener);
@@ -2764,6 +2871,7 @@
         if (Zotero.SIDownloader?._pendingAuthSession === session) {
           delete Zotero.SIDownloader._pendingAuthSession;
         }
+        await sessionQueue.drain(15000);
         finish();
       };
 
@@ -3039,6 +3147,7 @@
     _readerToolbarListener: null,
 
     async onStartup() {
+      shuttingDown = false;
       await Promise.all([Zotero.initializationPromise, Zotero.unlockPromise, Zotero.uiReadyPromise]);
 
       for (const host of PLAIN_UA_HOSTS) {
@@ -3072,6 +3181,9 @@
     },
 
     async onShutdown() {
+      shuttingDown = true;
+      cancelActiveRequests();
+
       for (const id of this.registeredMenuIDs) {
         try {
           Zotero.MenuManager?.unregisterMenu?.(id);
@@ -3484,6 +3596,7 @@
 
         // Pass 1: Silent automatic fetch across ALL missing items (never interrupts user mid-batch)
         for (const item of missingItems) {
+          if (shuttingDown) break;
           const r = await processFulltextForParentItem(item, {
             allowInteractive: false,
             forceRedownload: Boolean(options.forceRedownload),
@@ -3503,8 +3616,9 @@
 
         // Pass 2: Interactive auth stream-capture ONLY for blocked items (if interactive allowed)
         let remainingNeedsAuth = [];
-        if (options.allowInteractive !== false && needsAuth.length > 0) {
+        if (!shuttingDown && options.allowInteractive !== false && needsAuth.length > 0) {
           for (let i = 0; i < needsAuth.length; i++) {
+            if (shuttingDown) break;
             const { item, probe } = needsAuth[i];
             const r = await processFulltextForParentItem(item, {
               allowInteractive: true,
@@ -3519,7 +3633,7 @@
             } else {
               remainingNeedsAuth.push(probe);
             }
-            if (r.stopBatch) {
+            if (r.stopBatch || shuttingDown) {
               for (let j = i + 1; j < needsAuth.length; j++) {
                 remainingNeedsAuth.push(needsAuth[j].probe);
                 results.push({ ...needsAuth[j].probe, status: "skipped_batch" });
@@ -3639,6 +3753,7 @@
         );
 
         for (const item of targets) {
+          if (shuttingDown) break;
           const res = await processParentItem(item, options);
           if (res?.message) summaries.push(res.message);
           totalDownloaded += res?.downloaded || 0;
