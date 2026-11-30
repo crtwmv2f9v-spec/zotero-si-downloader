@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,18 +31,37 @@ PACKAGE_ITEMS = [
 ]
 
 
-def validate_sources() -> dict:
+def validate_sources(*, require_node: bool = False) -> dict:
     manifest_file = ROOT / "manifest.json"
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     addon_id = manifest["applications"]["zotero"]["id"]
     assert addon_id == "zotero-si-downloader@researchtools.local", f"Unexpected addon id: {addon_id}"
 
+    packaged = set(PACKAGE_ITEMS)
+    for icon_rel in (manifest.get("icons") or {}).values():
+        assert icon_rel in packaged, f"Manifest icon missing from PACKAGE_ITEMS: {icon_rel}"
+
+    # Verify every chrome://zotero-si-downloader/content/... reference exists in PACKAGE_ITEMS
+    chrome_ref_re = re.compile(r"chrome://zotero-si-downloader/(content/[A-Za-z0-9._/-]+)")
+    for rel in PACKAGE_ITEMS:
+        src = ROOT / rel
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing required plugin file: {src}")
+        if src.suffix.lower() in {".js", ".xhtml", ".json"}:
+            text = src.read_text(encoding="utf-8")
+            for match in chrome_ref_re.finditer(text):
+                ref_path = match.group(1)
+                assert ref_path in packaged, f"{rel} references {ref_path} which is missing from PACKAGE_ITEMS"
+                assert (ROOT / ref_path).is_file(), f"{rel} references missing file: {ref_path}"
+
     # XML well-formedness check for XHTML & SVG
     for rel in ("content/auth-dialog.xhtml", "content/icons/si-button.svg", "content/icons/pdf-button.svg"):
         ET.fromstring((ROOT / rel).read_text(encoding="utf-8"))
 
-    # JS syntax check via node if installed
+    # JS syntax check via node
     node = shutil.which("node")
+    if require_node and not node:
+        raise RuntimeError("Node.js is required (--require-node) for JS syntax validation, but `node` was not found in PATH")
     if node:
         for rel in ("bootstrap.js", "content/scripts/auth-dialog.js", "content/scripts/si-downloader.js"):
             proc = subprocess.run([node, "--check", str(ROOT / rel)], capture_output=True, text=True)
@@ -51,8 +71,8 @@ def validate_sources() -> dict:
     return manifest
 
 
-def build_xpi() -> Path:
-    manifest = validate_sources()
+def build_xpi(*, require_node: bool = False) -> Path:
+    manifest = validate_sources(require_node=require_node)
     DIST.mkdir(parents=True, exist_ok=True)
     if XPI_PATH.exists():
         XPI_PATH.unlink()
@@ -91,7 +111,7 @@ def atomic_copy_xpi(src: Path, dst: Path) -> None:
 
 if __name__ == "__main__":
     try:
-        xpi = build_xpi()
+        xpi = build_xpi(require_node="--require-node" in sys.argv)
         if "--install-profile" in sys.argv:
             force = "--force" in sys.argv
             zotero_running = is_zotero_running()
