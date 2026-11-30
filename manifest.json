@@ -1,0 +1,20 @@
+{
+  "manifest_version": 2,
+  "name": "Zotero 正文与 SI PDF 一键下载",
+  "version": "2.0.2",
+  "description": "双模一键下载：批量补全缺失正文 PDF（支持 Wiley TDM API、arXiv/EuropePMC/OpenAlex 免验证直下与认证流式捕获）+ 一键下载 Supporting Information PDF 到同目录（Word 自动无损转 PDF）。",
+  "author": "crtwmv2f9v-spec",
+  "homepage_url": "https://github.com/crtwmv2f9v-spec/zotero-si-downloader",
+  "icons": {
+    "48": "content/icons/si-button.svg",
+    "96": "content/icons/si-button.svg"
+  },
+  "applications": {
+    "zotero": {
+      "id": "zotero-si-downloader@researchtools.local",
+      "update_url": "https://zotero.org/support/plugins/zotero-si-downloader-update.json",
+      "strict_min_version": "6.999",
+      "strict_max_version": "10.*"
+    }
+  }
+}
