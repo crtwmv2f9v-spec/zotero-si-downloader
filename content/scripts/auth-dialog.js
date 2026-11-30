@@ -127,7 +127,10 @@
     downloadsBaseline: null,
     downloadsStartMs: 0,
     downloadsPendingSizes: new Map(),
+    downloadsPolling: false,
     challengeStuckTimer: null,
+    autoCheckTimer: null,
+    autoCheckInFlight: false,
     autoRetriedAfterClear: false,
     busy: false,
     closed: false,
@@ -270,6 +273,7 @@
         url = "https://" + url;
       }
       this.clearChallengeStuckWatchdog();
+      this.clearAutoCheckTimer();
       try {
         document.getElementById("si-url-input").value = url;
         const uri = Services.io.newURI(url);
@@ -283,6 +287,7 @@
 
     reload() {
       this.clearChallengeStuckWatchdog();
+      this.clearAutoCheckTimer();
       try {
         this.browser.reloadWithFlags(Ci.nsIWebNavigation.LOAD_FLAGS_BYPASS_CACHE);
       } catch (_) {
@@ -296,6 +301,13 @@
       if (this.challengeStuckTimer) {
         window.clearTimeout(this.challengeStuckTimer);
         this.challengeStuckTimer = null;
+      }
+    },
+
+    clearAutoCheckTimer() {
+      if (this.autoCheckTimer) {
+        window.clearTimeout(this.autoCheckTimer);
+        this.autoCheckTimer = null;
       }
     },
 
@@ -356,13 +368,17 @@
     },
 
     scheduleAutoCheckAfterNavigation() {
-      if (this.closed || this.busy || this.autoRetriedAfterClear) return;
+      if (this.closed || this.busy || this.autoRetriedAfterClear || this.autoCheckInFlight) return;
       const isFT = this.isFulltextMode();
       if (!isFT && !this.session?.blockedDirectCandidates?.length) return;
-      window.setTimeout(async () => {
-        if (this.closed || this.busy || this.autoRetriedAfterClear) return;
+      this.clearAutoCheckTimer();
+      this.autoCheckTimer = window.setTimeout(async () => {
+        this.autoCheckTimer = null;
+        if (this.closed || this.busy || this.autoRetriedAfterClear || this.autoCheckInFlight) return;
+        this.autoCheckInFlight = true;
         try {
           const snap = await this.getPageSnapshot();
+          if (this.closed || this.busy || this.autoRetriedAfterClear) return;
           if (!snap?.url || snap.url === "about:blank") return;
           const hasContent = Boolean((snap.html || "").trim() || (snap.bodyText || "").trim() || (snap.title || "").trim());
           if (!hasContent) {
@@ -376,6 +392,7 @@
           this.clearChallengeStuckWatchdog();
           this.autoRetriedAfterClear = true;
           const res = await this.session.tryQueuedCandidatesAfterAuth?.(this.browser, snap);
+          if (this.closed) return;
           if (res?.downloaded > 0) {
             this.setStatus(
               `✓ 认证已通过，自动下载并挂载 ${res.downloaded} 个${this.kindLabel()}：${(res.names || []).join("；")}`,
@@ -390,6 +407,7 @@
           }
           if (isFT) {
             const extRes = await this.session.extractAndDownloadFromAuthBrowser?.(this.browser, snap);
+            if (this.closed) return;
             if (extRes?.downloaded > 0) {
               this.setStatus(
                 `✓ 认证已通过，自动提取并挂载${this.kindLabel()}：${(extRes.names || []).join("；")}`,
@@ -402,6 +420,8 @@
           }
         } catch (e) {
           Zotero.debug(`[SI Auth] Auto-check after nav skipped: ${e}`);
+        } finally {
+          this.autoCheckInFlight = false;
         }
       }, 1300);
     },
@@ -749,7 +769,8 @@
     },
 
     async pollSystemDownloads(downloadsDir) {
-      if (this.closed) return;
+      if (this.closed || this.downloadsPolling) return;
+      this.downloadsPolling = true;
       const isFT = this.isFulltextMode();
       try {
         const children = await IOUtils.getChildren(downloadsDir);
@@ -805,6 +826,8 @@
         }
       } catch (e) {
         Zotero.debug(`[SI Auth] pollSystemDownloads warning: ${e}`);
+      } finally {
+        this.downloadsPolling = false;
       }
     },
 
@@ -873,6 +896,7 @@
       if (this.closed) return;
       this.closed = true;
       this.clearChallengeStuckWatchdog();
+      this.clearAutoCheckTimer();
       if (this.downloadsTimer) {
         window.clearInterval(this.downloadsTimer);
         this.downloadsTimer = null;
