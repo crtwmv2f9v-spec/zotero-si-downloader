@@ -34,8 +34,17 @@ PACKAGE_ITEMS = [
 def validate_sources(*, require_node: bool = False) -> dict:
     manifest_file = ROOT / "manifest.json"
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-    addon_id = manifest["applications"]["zotero"]["id"]
+    zotero_cfg = manifest["applications"]["zotero"]
+    addon_id = zotero_cfg["id"]
     assert addon_id == "zotero-si-downloader@researchtools.local", f"Unexpected addon id: {addon_id}"
+    update_url = zotero_cfg.get("update_url", "")
+    assert isinstance(update_url, str) and update_url.startswith("https://"), (
+        f"Zotero 7-10 Extension.sys.mjs requires applications.zotero.update_url (https://...); got: {update_url!r}"
+    )
+    strict_max = zotero_cfg.get("strict_max_version", "")
+    assert isinstance(strict_max, str) and strict_max.strip(), (
+        "Zotero 7-10 Extension.sys.mjs requires applications.zotero.strict_max_version"
+    )
 
     packaged = set(PACKAGE_ITEMS)
     for icon_rel in (manifest.get("icons") or {}).values():
