@@ -142,3 +142,13 @@ test("adding the other kind keeps original file counts and never repeats the fir
   assert.deepEqual(calls, [["main", 1], ["main", 2], ["si", 1], ["si", 2]]);
   assert.deepEqual(Array.from(tasks.last.rows, row => row.count), [1, 1, 2, 2]);
 });
+
+test("non-interactive SI reports blocked pages separately from pages with no links", async () => {
+  for (const [status, expected] of [[403, "needs_auth"], [200, "none"]]) {
+    const plugin = loadPlugin({ request: () => ({ status, responseText: "" }) });
+    const result = await plugin.runTasks([job(1, "si")], { silent: true, allowInteractive: false });
+    assert.equal(result.results[0].status, expected);
+    assert.equal(result.needsAuthCount, status === 403 ? 1 : 0);
+    assert.equal(result.results[0].authenticate, undefined);
+  }
+});

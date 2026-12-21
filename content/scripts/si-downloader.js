@@ -32,7 +32,7 @@
   const { httpText, isAuthStatus, hasPDFMagic, hasWordOrRTFMagic, WORD_EXT_SET, normalizeEscapes,
     cleanURL, extensionFromName, parseFilenameFromDisposition, filenameFromURL } = engine;
   const {
-    PLAIN_UA_HOSTS, SI_TEXT_RE, SI_URL_RE, getPII, detectPublisher, buildArticleURLs,
+    PLAIN_UA_HOSTS, SI_TEXT_RE, SI_URL_RE, extractNodeContext, getPII, detectPublisher, buildArticleURLs,
     createCollector, scanDocumentAndLinks, scanArticle, addWileyConstructedLinks, addElsevierConstructedLinks,
     expandFigshareURL, figshareSearchByDOIOrTitle, similarEnough, addEuropePMCSupplements, prepareCandidates,
     extractArxivID, collectFulltextCandidates, extractFulltextURLsFromHTML,
@@ -328,6 +328,8 @@
     const filenames = new Set();
     const siFilenames = new Set();
     const hashes = new Set();
+    const siHashes = new Set();
+    const mainHashes = new Set();
     const ids = parentItem.getAttachments?.() || [];
     const atts = ids.length ? Zotero.Items.get(ids) : [];
 
@@ -340,16 +342,20 @@
       try {
         const p = await att.getFilePathAsync();
         if (p && (await IOUtils.exists(p))) {
+          const si = isLikelySIChild(att);
           if (fn) {
             filenames.add(fn);
-            if (isLikelySIChild(att)) siFilenames.add(fn);
+            if (si) siFilenames.add(fn);
           }
           const h = await sha256HexFromFile(p);
-          if (h) hashes.add(h);
+          if (h) {
+            hashes.add(h);
+            (si ? siHashes : mainHashes).add(h);
+          }
         }
       } catch (_) {}
     }
-    return { urls, filenames, siFilenames, hashes };
+    return { urls, filenames, siFilenames, hashes, siHashes, mainHashes };
   }
 
   function isFileExistsError(err) {
@@ -398,6 +404,9 @@
     const hash = await sha256HexFromBytes(bytes);
     const desiredName = ensurePDFExtension(rawFilename || filenameFromURL(sourceURL, "Supporting_Information.pdf"));
 
+    if (hash && existing.mainHashes?.has(hash) && !existing.siHashes?.has(hash)) {
+      return { wrongKind: true };
+    }
     if (hash && existing.hashes.has(hash)) {
       return { skipped: true, filename: desiredName };
     }
@@ -461,7 +470,10 @@
     if (path) await cleanAppleDouble(path);
     const key = normalizeEscapes(sourceURL || "").replace(/#.*$/, "");
     if (key) existing.urls.add(key);
-    if (hash) existing.hashes.add(hash);
+    if (hash) {
+      existing.hashes.add(hash);
+      existing.siHashes?.add(hash);
+    }
     existing.filenames.add(filename.toLowerCase());
     existing.siFilenames?.add(filename.toLowerCase());
     return { success: true, filename, path: path || "", linked, attachmentID: att?.id };
@@ -596,7 +608,7 @@
       autoCloseOnFirstStreamPDF: main || Boolean(context.directSinglePDFMode),
       expectedMinCount: main ? 1 : context.blockedCandidates?.length || 1,
       downloadedCount: 0, batchIndex: context.batchIndex || 1, batchTotal: context.batchTotal || 1,
-      stopBatchRequested: false, isChallengeSnapshot,
+      stopBatchRequested: false, isChallengeSnapshot, extractNodeContext,
     });
     return new Promise(resolve => {
       let closing = false;
@@ -825,7 +837,7 @@
                   failed,
                   names: [],
                   streamingInProgress: true,
-                  reason: "正在浏览器内直连加载候选 SI 文件并自动捕获，请稍候…",
+                  reason: "正在下载 SI…",
                 };
               } catch (_) {}
             }
@@ -836,7 +848,7 @@
             skipped,
             failed,
             names,
-            reason: pdfCandidates.length ? `识别 ${pdfCandidates.length} 个候选，下载失败 ${failed} 个` : "当前页面未检出可转换的 SI PDF / Word 文档",
+            reason: pdfCandidates.length ? `识别 ${pdfCandidates.length} 个候选，下载失败 ${failed} 个` : "未找到 SI 链接",
           };
         });
       },
@@ -936,9 +948,8 @@
 
   async function processParentItem(parentItem, options = {}) {
     const title = parentItem.getField("title") || "未命名文献";
-    const shortTitle = title.length > 56 ? `${title.slice(0, 53)}…` : title;
     if (!isLibraryFilesEditable(parentItem)) {
-      return { status: "error", downloaded: 0, message: `✗ 当前文献所在文库不支持写入附件：${shortTitle}` };
+      return { status: "error", downloaded: 0, message: "当前文库不允许添加附件。" };
     }
     const doi = getDOI(parentItem);
     const originalURL = parentItem.getField("url") || "";
@@ -946,7 +957,7 @@
     const urls = buildArticleURLs(parentItem, publisher, doi, originalURL);
 
     if (!urls.length && !doi) {
-      return { status: "error", message: `✗ 缺少 DOI 与网址，无法定位 SI：${shortTitle}` };
+      return { status: "error", message: "请补充 DOI 或网址后重试。" };
     }
 
     const collector = createCollector(urls[0] || (doi ? `https://doi.org/${doi}` : ""));
@@ -962,7 +973,7 @@
 
     let authTriggered = false;
     let authTriggerURL = urls[0] || (doi ? `https://doi.org/${doi}` : "");
-    let authReason = "";
+    let loginRequired = false;
     let fetchedAnyCleanPage = collector.candidates.some((c) => !c.landing);
 
     // Fast path 2: Fetch article / SI landing pages if we don't already have direct candidates
@@ -976,12 +987,11 @@
           if (isAuthStatus(resp.status) || isChallengeText(docTitle, resp.text)) {
             authTriggered = true;
             authTriggerURL = resp.finalURL || u;
-            authReason = `检测到 ${publisher} 人机验证 / 访问认证（HTTP ${resp.status || "Challenge"}），请在下方完成验证后提取或直接点击 SI PDF。`;
             continue;
           }
           if (LOGIN_GATE_RE.test(resp.text)) {
             authTriggerURL = resp.finalURL || u;
-            authReason = `检测到 ${publisher} 机构访问登录提示，可在下方完成认证或点「系统浏览器打开」。`;
+            loginRequired = true;
           }
           fetchedAnyCleanPage = true;
           const base = resp.finalURL || u;
@@ -992,7 +1002,6 @@
           if (isAuthStatus(st)) {
             authTriggered = true;
             authTriggerURL = u;
-            authReason = `访问 ${publisher} 页面触发认证拦截（HTTP ${st}），请在下方完成人工验证。`;
           }
           log(`Landing fetch failed ${u}: ${err}`);
         }
@@ -1003,7 +1012,6 @@
     if (blockedPage) {
       authTriggered = true;
       authTriggerURL = blockedPage.url;
-      authReason = `访问 SI 列表页触发验证（${publisher}，HTTP ${blockedPage.status || "Challenge"}），请在下方完成人工验证。`;
     }
 
     // Europe PMC open mirror fallback before troubling the user with manual auth!
@@ -1036,9 +1044,6 @@
       } else if (res.authBlocked) {
         authTriggered = true;
         blockedCandidates.push(cand);
-        if (!authReason) {
-          authReason = `下载 SI PDF 直链时触发 ${publisher} 认证拦截，请在下方完成人工验证（通过后将自动续传挂载）。`;
-        }
       }
     }
 
@@ -1046,7 +1051,7 @@
       return {
         status: "error",
         downloaded: 0,
-        message: `✗ 保存 SI 附件失败（${saveErrorMsg}）：${shortTitle}`,
+        message: `保存 SI 失败（${saveErrorMsg}）`,
       };
     }
 
@@ -1092,7 +1097,7 @@
       return {
         status: "ok",
         downloaded,
-        message: `✓ ${publisher}｜已下载 ${downloaded} 个 SI PDF（${locLabel}）：${names.slice(0, 3).join("；")}${names.length > 3 ? "…" : ""}`,
+        message: `${locLabel} · ${names.slice(0, 3).join("；")}${names.length > 3 ? "…" : ""}`,
       };
     }
 
@@ -1100,24 +1105,30 @@
       return {
         status: "skipped",
         downloaded: 0,
-        message: `＝ ${publisher}｜当前条目已存在全部 ${skipped} 个 SI PDF，跳过重复。`,
+        message: `已有 ${skipped} 个 SI 文件。`,
       };
     }
 
-    // Escalate to interactive manual authentication window when auth/challenge triggered OR when allowInteractiveFallback is enabled (default true on manual button click!)
-    const shouldOpenInteractive =
-      !engine.cancelled && options.allowInteractive !== false &&
-      (authTriggered || blockedCandidates.length > 0 || !fetchedAnyCleanPage || (!pdfCandidates.length && urls.length > 0));
-
-    if (shouldOpenInteractive) {
+    // A blocked request is different from an accessible page without SI links.
+    const blocked = authTriggered || blockedCandidates.length > 0;
+    const offerManual = options.allowInteractive !== false &&
+      (!fetchedAnyCleanPage || (!pdfCandidates.length && urls.length > 0));
+    if (!engine.cancelled && (blocked || offerManual)) {
       const openURL =
         blockedCandidates.length === 1
           ? blockedCandidates[0].url
           : authTriggerURL || urls[0] || `https://doi.org/${doi}`;
-      const reasonText =
-        authReason ||
-        `直接请求未在 ${publisher} 页面检出公开 SI PDF（可能需登录或动态加载）。您可在下方完成登录/验证并点「已完成认证」，或直接点击页面上的 SI PDF 链接自动捕获。`;
+      const reasonText = blockedCandidates.length
+        ? "请在下方登录或验证，随后会重试下载。"
+        : authTriggered || loginRequired ? "请在下方登录或验证，再点击「提取 SI」。"
+        : "未找到 SI。请打开网页中的补充材料链接，或登录后点击「提取 SI」。";
 
+      if (options.allowInteractive === false) {
+        return {
+          status: downloaded ? "partial" : "needs_auth", downloaded, publisher, doi,
+          authURL: openURL, message: "访问受限，请在网页中检查 SI。",
+        };
+      }
       const context = {
         publisher, doi, initialURL: openURL, reasonText, blockedCandidates,
         directSinglePDFMode: blockedCandidates.length === 1,
@@ -1131,7 +1142,7 @@
           const partial = captured.downloaded < blockedCandidates.length;
           return {
             status: partial ? "partial" : "ok", downloaded: total, stopBatch,
-            message: publisher + "｜已挂载 " + total + " 个 SI" + (partial ? "，仍有未完成的附件" : "") +
+            message: "已添加 " + total + " 个 SI 文件" + (partial ? "，仍有未完成的附件" : "") +
               " · " + [...names, ...captured.names].slice(0, 3).join("；"),
           };
         }
@@ -1144,12 +1155,12 @@
     }
 
     if (downloaded) {
-      return { status: "partial", downloaded, message: "已挂载部分 SI，仍有未完成的附件" };
+      return { status: "partial", downloaded, message: "部分 SI 未下载，可重试。" };
     }
     return {
       status: "none",
       downloaded: 0,
-      message: `✗ ${publisher}｜未找到 SI PDF：${shortTitle}`,
+      message: "未找到可下载的 SI。",
     };
   }
 
@@ -1261,6 +1272,9 @@
       return { success: false, notPDF: true };
     }
     const hash = await sha256HexFromBytes(bytes);
+    if (hash && existing?.siHashes?.has(hash) && !existing.mainHashes?.has(hash)) {
+      return { wrongKind: true };
+    }
     if (hash && existing?.hashes?.has(hash)) {
       return { skipped: true, filename: rawFilename || "全文.pdf" };
     }
@@ -1297,7 +1311,10 @@
       if (storedPath) await cleanAppleDouble(storedPath);
       const finalFilename = att?.attachmentFilename || (fileBaseName ? `${fileBaseName}.pdf` : safePdfName);
       if (existing) {
-        if (hash) existing.hashes.add(hash);
+        if (hash) {
+          existing.hashes.add(hash);
+          existing.mainHashes?.add(hash);
+        }
         if (sourceURL) existing.urls.add(normalizeEscapes(sourceURL).replace(/#.*$/, ""));
         existing.filenames.add(finalFilename.toLowerCase());
       }
@@ -1442,7 +1459,7 @@
                 failed,
                 names: [],
                 streamingInProgress: true,
-                reason: "正在浏览器内加载正文 PDF 文件流并自动捕获，请稍候…",
+                reason: "正在下载正文…",
               };
             } catch (_) {}
           }
@@ -1462,7 +1479,6 @@
 
   async function processFulltextForParentItem(parentItem, options = {}) {
     const title = parentItem.getField("title") || "未命名文献";
-    const shortTitle = title.length > 52 ? `${title.slice(0, 49)}…` : title;
     const doi = getDOI(parentItem);
     const originalURL = parentItem.getField("url") || "";
     const publisher = detectPublisher(parentItem, doi, originalURL);
@@ -1476,7 +1492,7 @@
         publisher,
         doi,
         title,
-        message: `✗ 当前文献所在文库不支持写入附件：${shortTitle}`,
+        message: "当前文库不允许添加附件。",
       };
     }
 
@@ -1491,7 +1507,7 @@
           publisher,
           doi,
           title,
-          message: `＝ 已有正文 PDF，跳过：${shortTitle}`,
+          message: "已有正文 PDF。",
         };
       }
     }
@@ -1505,7 +1521,7 @@
         publisher,
         doi,
         title,
-        message: `✗ 缺少 DOI 与网址：${shortTitle}`,
+        message: "请补充 DOI 或网址后重试。",
       };
     }
 
@@ -1533,7 +1549,7 @@
           publisher,
           doi,
           title,
-          message: `✓ ${publisher}（${res.source || cand.source}）｜已下载正文：${res.filename}`,
+          message: res.filename,
         };
       }
       if (res.skipped) {
@@ -1545,7 +1561,7 @@
           publisher,
           doi,
           title,
-          message: `＝ 已有相同正文 PDF：${shortTitle}`,
+          message: "已有相同的正文 PDF。",
         };
       }
       if (res.saveError) {
@@ -1570,7 +1586,7 @@
         publisher,
         doi,
         title,
-        message: `✗ 保存正文 PDF 失败（${saveErrorMsg}）：${shortTitle}`,
+        message: `保存正文失败（${saveErrorMsg}）`,
       };
     }
 
@@ -1584,7 +1600,7 @@
         publisher,
         doi,
         title,
-        message: `✗ 网络连接失败或请求超时，跳过认证弹窗：${shortTitle}`,
+        message: "连接失败或超时，请稍后重试。",
       };
     }
 
@@ -1609,7 +1625,7 @@
         authURL: openURL,
         blockedCandidates,
         wileyTokenConfigured: Boolean(wileyToken),
-        message: `⚠ ${publisher}｜需认证后捕获正文：${shortTitle}`,
+        message: "需要在网页中获取正文。",
       };
       if (probe.status === "needs_auth" && options.allowInteractive !== false) {
         if (!blockedCandidates.length && preferredDirect) probe.blockedCandidates = [preferredDirect];
@@ -1625,13 +1641,12 @@
 
   async function authenticateMain(parentItem, probe, options, batchIndex, batchTotal) {
     const { publisher, doi, title, authURL, blockedCandidates } = probe;
-    const shortTitle = title.slice(0, 52);
     if (!options.forceRedownload && (await hasValidMainPDF(parentItem)).exists) {
       return { status: "exists", downloaded: 0, message: "已有正文 PDF" };
     }
     const reasonText = publisher === "Wiley" && !probe.wileyTokenConfigured
-      ? "请完成 Wiley 认证。也可以在工具菜单配置 Wiley TDM Token。"
-      : "请完成认证后打开正文 PDF，下载完成后会自动处理下一项。";
+      ? "请登录 Wiley 后打开正文 PDF，或在工具菜单设置 TDM Token。"
+      : "请在下方打开正文 PDF。如需登录，请先登录。";
     const authRes = await openFulltextInteractiveAuthDialog(parentItem, {
       publisher,
       doi,
@@ -1652,7 +1667,7 @@
         publisher,
         doi,
         title,
-        message: `✓ ${publisher}（认证捕获）｜已挂载正文：${authRes.names[0] || shortTitle}`,
+        message: authRes.names[0] || "已添加正文 PDF。",
       };
     }
 
@@ -1665,7 +1680,7 @@
       publisher,
       doi,
       title,
-      message: `－ 已跳过正文补全：${shortTitle}`,
+      message: "已跳过正文。",
     };
   }
 
@@ -1687,10 +1702,10 @@
     const input = { value: current };
     const ok = Services.prompt.prompt(
       Zotero.getMainWindow(),
-      "配置 Wiley TDM API Token（自动下载免 Cloudflare 验证）",
+      "设置 Wiley TDM Token",
       `当前状态：${masked}\n\n` +
-        `1. 在校园网下打开 https://onlinelibrary.wiley.com/library-info/resources/text-and-datamining 免费生成个人 TDM Token；\n` +
-        `2. 粘贴到下方后将保存至 Zotero 配置（留空确定可清除）：`,
+        `申请地址 https://onlinelibrary.wiley.com/library-info/resources/text-and-datamining\n` +
+        `输入令牌后保存在 Zotero 和本机共享配置中。留空并确认可清除。`,
       input,
       null,
       {}
@@ -1700,8 +1715,8 @@
     showToast(
       saved ? "已保存 Wiley TDM Token" : "已清除 Wiley TDM Token",
       saved
-        ? "后续补全 Wiley 文献正文（Adv. Mater. / Adv. Funct. Mater. 等）将优先走官方 TDM 接口后台直下。"
-        : "已清空本地与 Zotero 中的 Wiley TDM Token。"
+        ? "下载 Wiley 正文时会优先使用此令牌。"
+        : "仍可通过网页下载正文。"
     );
     return { ok: true, configured: Boolean(saved) };
   }
@@ -1856,7 +1871,7 @@
       const btn = doc.createXULElement("toolbarbutton");
       btn.id = TOOLBAR_BTN_ID;
       btn.classList.add("zotero-tb-button");
-      btn.setAttribute("tooltiptext", "一键下载 Supporting Information PDF 到当前条目（触发认证可人工验证，快捷键 ⌥⌘S）");
+      btn.setAttribute("tooltiptext", "下载补充材料 SI（⌥⌘S）");
       btn.setAttribute("tabindex", "-1");
 
       const img = doc.createXULElement("image");
@@ -1889,7 +1904,7 @@
       btn.classList.add("zotero-tb-button");
       btn.setAttribute(
         "tooltiptext",
-        "一键补全缺失正文 PDF（选中条目优先；未选条目时批量补全当前目录，支持 Wiley TDM / 开放源直下与认证流式捕获，快捷键 ⌥⌘P）"
+        "补全正文 PDF（⌥⌘P）。未选中文献时处理当前分类。"
       );
       btn.setAttribute("tabindex", "-1");
 
@@ -1988,7 +2003,7 @@
       btn.type = "button";
       btn.tabIndex = -1;
       btn.className = `toolbar-button ${READER_BTN_CLASS}`;
-      btn.title = "一键下载 Supporting Information PDF 到当前文献条目（⌥⌘S）";
+      btn.title = "下载补充材料 SI（⌥⌘S）";
       const svgNS = "http://www.w3.org/2000/svg";
       const svg = doc.createElementNS(svgNS, "svg");
       svg.setAttribute("width", "20");
@@ -2045,7 +2060,7 @@
               icon: PDF_ICON_CHROME_URL,
               onShowing: (_event, context) => {
                 context?.menuElem?.removeAttribute?.("data-l10n-id");
-                context?.menuElem?.setAttribute?.("label", "补全缺失正文 PDF（自动直下 / 认证捕获）");
+                context?.menuElem?.setAttribute?.("label", "补全正文 PDF");
                 const targets = resolveTargetParentItems();
                 context?.setVisible?.(targets.length > 0);
                 context?.setEnabled?.(targets.length > 0);
@@ -2059,7 +2074,7 @@
               icon: ICON_CHROME_URL,
               onShowing: (_event, context) => {
                 context?.menuElem?.removeAttribute?.("data-l10n-id");
-                context?.menuElem?.setAttribute?.("label", "下载 Supporting Information PDF");
+                context?.menuElem?.setAttribute?.("label", "下载补充材料 SI");
                 const targets = resolveTargetParentItems();
                 context?.setVisible?.(targets.length > 0);
                 context?.setEnabled?.(targets.length > 0);
@@ -2086,7 +2101,7 @@
               icon: PDF_ICON_CHROME_URL,
               onShowing: (_event, context) => {
                 context?.menuElem?.removeAttribute?.("data-l10n-id");
-                context?.menuElem?.setAttribute?.("label", "补全本目录缺失正文 PDF");
+                context?.menuElem?.setAttribute?.("label", "补全此分类的正文 PDF");
                 const { collection } = resolveCollectionRegularItems();
                 context?.setVisible?.(Boolean(collection));
                 context?.setEnabled?.(Boolean(collection));
@@ -2123,7 +2138,7 @@
               icon: PDF_ICON_CHROME_URL,
               onShowing: (_event, context) => {
                 context?.menuElem?.removeAttribute?.("data-l10n-id");
-                context?.menuElem?.setAttribute?.("label", "补全当前目录缺失正文 PDF");
+                context?.menuElem?.setAttribute?.("label", "补全当前分类的正文 PDF");
                 context?.setVisible?.(true);
                 context?.setEnabled?.(true);
               },
@@ -2136,7 +2151,7 @@
               icon: ICON_CHROME_URL,
               onShowing: (_event, context) => {
                 context?.menuElem?.removeAttribute?.("data-l10n-id");
-                context?.menuElem?.setAttribute?.("label", "配置 Wiley TDM Token（自动下载免验证）…");
+                context?.menuElem?.setAttribute?.("label", "设置 Wiley TDM Token…");
                 context?.setVisible?.(true);
                 context?.setEnabled?.(true);
               },
@@ -2216,7 +2231,7 @@
       const { collection, items } = resolveCollectionRegularItems(explicitCollection);
       if (!collection) {
         if (!options.silent) {
-          showToast("请先选择一个分类目录", "在左侧目录树中点击目标分类目录后再运行。", true);
+          showToast("请先选择分类", "在左侧选择要补全的分类。", true);
         }
         return { ok: false, error: "no-collection" };
       }

@@ -244,3 +244,25 @@ test("path lookup failure after import does not turn a completed attachment into
   assert.ok((await plugin.tryDownloadCandidateDirect(parent, candidate, existing)).skipped);
   assert.equal(imports.length, 1);
 });
+
+test("matching the opposite attachment type never satisfies a missing download", async () => {
+  const item = { ...parent, getAttachments: () => [77] };
+  for (const isSI of [true, false]) {
+    const attachment = {
+      isAttachment: () => true, getFilePathAsync: async () => "/fixture.pdf", attachmentFilename: "fixture.pdf",
+      getField: key => key === "title" ? (isSI ? "Supporting Information" : "Full Text") : "",
+    };
+    const plugin = loadInternal({
+      attachments: [attachment], request: () => response(),
+      io: { exists: async () => true, read: async () => pdf },
+      zotero: { getMainWindow: () => ({ crypto: globalThis.crypto }) },
+    });
+    const existing = await plugin.collectExistingState(item);
+    const si = await plugin.tryDownloadCandidateDirect(item, candidate, existing);
+    const main = await plugin.tryDownloadFulltextCandidateDirect(item, { url: "https://example.org/main.pdf" }, existing);
+    assert.equal((isSI ? si : main).skipped, true);
+    const opposite = isSI ? main : si;
+    assert.equal(opposite.wrongKind, true);
+    assert.equal(opposite.skipped, undefined);
+  }
+});

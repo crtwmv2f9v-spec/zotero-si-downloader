@@ -161,6 +161,7 @@ function createPublishers(engine, CONFIG, log) {
   function createCollector(baseURL) {
     const candidates = [];
     const seen = new Set();
+    const editorialURLs = new Set();
     const baseClean = String(baseURL || "").replace(/#.*$/, "");
 
     function add(rawURL, opts = {}) {
@@ -168,6 +169,16 @@ function createPublishers(engine, CONFIG, log) {
       const url = cleanURL(rawURL, opts.baseURL || baseURL);
       if (!url) return;
       const urlNoHash = url.replace(/#.*$/, "");
+      // Nature also serves editorial documents under the same MOESM URLs as SI.
+      // An explicit link label takes precedence over generic links and raw HTML.
+      if (editorialURLs.has(urlNoHash)) return;
+      if (/^(?:(?:transparent\s+)?peer[- ]review(?:\s+(?:file|history|report))?|(?:nature\s+portfolio\s+)?reporting\s+summary)\b/i.test((opts.title || "").trim())) {
+        editorialURLs.add(urlNoHash);
+        for (let i = candidates.length - 1; i >= 0; i--) {
+          if (candidates[i].url === urlNoHash) candidates.splice(i, 1);
+        }
+        return;
+      }
       // Never add the article HTML page itself or non-SI noise URLs
       if (baseClean && urlNoHash === baseClean) return;
       if (NON_SI_URL_NOISE_RE.test(urlNoHash)) return;
@@ -227,13 +238,23 @@ function createPublishers(engine, CONFIG, log) {
     return { candidates, add };
   }
 
+  const linkSelector = "a[href], area[href], [data-url], [data-href], [data-download-url], [data-pdf-url], [data-file]";
+
+  const siSection = "#supplementary-information, .c-article-supplementary__item, .supp-info, .supplementary-data, .supplementary-material";
+
   function extractNodeContext(node) {
     try {
       let text = `${node.textContent || ""} ${node.getAttribute?.("aria-label") || ""} ${node.getAttribute?.("title") || ""} ${node.getAttribute?.("download") || ""}`;
+      if (node.closest?.(siSection) || node.getAttribute?.("rel") === "supplemental-data") {
+        text += " Supporting Information";
+      }
       let cur = node.parentElement;
       for (let i = 0; cur && i < 4; i++, cur = cur.parentElement) {
+        // Never borrow a neighbouring download's label from a shared wrapper.
+        if (cur.localName === "body" || cur.localName === "html") break;
         const pt = (cur.textContent || "").replace(/\s+/g, " ").trim();
-        if (pt.length <= 650) text += ` ${pt}`;
+        if (pt.length > 650 || cur.querySelectorAll(linkSelector).length > 1) break;
+        text += ` ${pt}`;
       }
       return text.replace(/\s+/g, " ").slice(0, 1200);
     } catch (_) {
@@ -303,7 +324,7 @@ function createPublishers(engine, CONFIG, log) {
 
       let allNodes = [];
       try {
-        allNodes = doc.querySelectorAll("a[href], [data-url], [data-href], [data-download-url], [data-pdf-url], [data-file]");
+        allNodes = doc.querySelectorAll(linkSelector);
       } catch (_) {}
       for (const node of allNodes) {
         const ctx = extractNodeContext(node);
@@ -937,7 +958,7 @@ function createPublishers(engine, CONFIG, log) {
         }
         for (const n of nodes) {
           const href = n.getAttribute("href") || n.href || "";
-          const ctx = `${n.textContent || ""} ${n.getAttribute("title") || ""} ${n.getAttribute("aria-label") || ""}`;
+          const ctx = extractNodeContext(n);
           if (SI_TEXT_RE.test(ctx) || SI_URL_RE.test(href)) continue;
           push(href, 85, `sel:${sel}`);
         }
@@ -989,7 +1010,7 @@ function createPublishers(engine, CONFIG, log) {
   }
 
   return {
-    PLAIN_UA_HOSTS, SI_TEXT_RE, SI_URL_RE, getPII, detectPublisher, buildArticleURLs,
+    PLAIN_UA_HOSTS, SI_TEXT_RE, SI_URL_RE, extractNodeContext, getPII, detectPublisher, buildArticleURLs,
     createCollector, scanDocumentAndLinks, scanArticle, addWileyConstructedLinks, addElsevierConstructedLinks,
     expandFigshareURL, figshareSearchByDOIOrTitle, similarEnough, addEuropePMCSupplements, prepareCandidates,
     extractArxivID, collectFulltextCandidates, extractFulltextURLsFromHTML,

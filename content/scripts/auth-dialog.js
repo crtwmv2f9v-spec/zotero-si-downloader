@@ -140,11 +140,15 @@
     },
 
     kindLabel() {
-      return this.isFulltextMode() ? "正文 PDF" : "SI PDF";
+      return this.isFulltextMode() ? "正文 PDF" : "SI";
+    },
+
+    showWrongKind() {
+      this.setStatus(this.isFulltextMode() ? "该文件与已有 SI 相同，请选择正文 PDF。" : "该文件与已有正文相同，请选择 SI。", "warn");
     },
 
     extractButtonIdleText() {
-      return this.isFulltextMode() ? "已完成认证，提取并下载正文 PDF" : "已完成认证，提取并下载 SI PDF";
+      return this.isFulltextMode() ? "提取正文" : "提取 SI";
     },
 
     init() {
@@ -156,7 +160,7 @@
       this.browser = document.getElementById("si-auth-browser");
 
       const isFT = this.isFulltextMode();
-      const winTitle = isFT ? "正文 PDF 人工认证与下载助手" : "Supporting Information 人工认证与下载助手";
+      const winTitle = isFT ? "下载正文 PDF" : "下载补充材料 SI";
       try {
         document.title = winTitle;
         document.documentElement?.setAttribute("title", winTitle);
@@ -170,7 +174,8 @@
       const finishBtn = document.getElementById("si-btn-finish");
       const stopBatchBtn = document.getElementById("si-btn-stop-batch");
 
-      badge.textContent = this.session.publisher || "Publisher";
+      badge.textContent = this.session.publisher === "Publisher" ? "" : this.session.publisher || "";
+      badge.hidden = !badge.textContent;
       paperTitle.textContent = this.session.paperTitle || "当前选中条目";
       paperTitle.title = this.session.paperTitle || "";
 
@@ -178,8 +183,8 @@
       if (pickBtn) {
         pickBtn.textContent = isFT ? "选择本地 PDF…" : "选择本地 SI…";
         pickBtn.title = isFT
-          ? "直接选择本机已下载好的正文 PDF 挂载到当前条目"
-          : "直接选择本机已下载好的 SI 文档（PDF / Word / ZIP，Word 自动无损转 PDF）挂载到当前条目";
+          ? "将本地 PDF 添加为正文"
+          : "添加 PDF、Word 或 ZIP 中的补充材料";
       }
       if (Number(this.session.batchTotal) > 1) {
         const idx = Number(this.session.batchIndex) || 1;
@@ -188,17 +193,14 @@
           batchBadge.textContent = (isFT ? "正文" : "SI") + ` 认证 ${idx} / ${tot}`;
           batchBadge.style.display = "inline-block";
         }
-        if (finishBtn) finishBtn.textContent = "跳过当前任务";
+        if (finishBtn) finishBtn.textContent = "跳过当前";
         if (stopBatchBtn) stopBatchBtn.style.display = "inline-block";
       }
 
       if (this.session.initialReason) {
         this.setStatus(this.session.initialReason, "warn");
       } else if (isFT) {
-        this.setStatus(
-          "请在下方页面完成人机验证或机构登录；通过后将自动捕获正文 PDF 并挂载到当前条目，也可以直接点击网页中的 Download PDF 按钮。",
-          "warn"
-        );
+        this.setStatus("请登录后打开正文 PDF。", "warn");
       }
 
       // Configure browser UA so Cloudflare Turnstile & publisher firewalls accept Gecko
@@ -328,10 +330,7 @@
           const hasContent = Boolean((snap?.html || "").trim() || (snap?.bodyText || "").trim() || (snap?.title || "").trim());
           if (!hasContent || this.session.isChallengeSnapshot?.(snap)) {
             this.highlightSystemBrowserButton();
-            this.setStatus(
-              "内嵌浏览器人机验证超过 10 秒仍未出现可勾选框（Zotero 内置 Gecko 引擎在 Science 等 Cloudflare 站点易卡在无交互验证循环）。请直接点上方「系统浏览器打开（监听下载）」，在系统浏览器完成验证并下载后本窗口会自动捕获挂载。",
-              "warn"
-            );
+            this.setStatus("验证时间较长，可改用浏览器下载。", "warn");
           }
         } catch (_) {}
       }, 10000);
@@ -394,10 +393,7 @@
           const res = await this.session.tryQueuedCandidatesAfterAuth?.(this.browser, snap);
           if (this.closed) return;
           if (res?.downloaded > 0) {
-            this.setStatus(
-              `✓ 认证已通过，自动下载并挂载 ${res.downloaded} 个${this.kindLabel()}：${(res.names || []).join("；")}`,
-              "ok"
-            );
+            this.setStatus(`已添加 ${(res.names || []).join("、")}`, "ok");
             if (!res.remaining || isFT) {
               window.setTimeout(() => {
                 this.closeDialog();
@@ -409,10 +405,7 @@
             const extRes = await this.session.extractAndDownloadFromAuthBrowser?.(this.browser, snap);
             if (this.closed) return;
             if (extRes?.downloaded > 0) {
-              this.setStatus(
-                `✓ 认证已通过，自动提取并挂载${this.kindLabel()}：${(extRes.names || []).join("；")}`,
-                "ok"
-              );
+              this.setStatus(`已添加 ${(extRes.names || []).join("、")}`, "ok");
               window.setTimeout(() => {
                 this.closeDialog();
               }, 650);
@@ -544,7 +537,7 @@
             }
 
             if (isWordStream) {
-              self.setStatus("检测到 Word 格式补充材料，正在通过 LibreOffice 自动转换为 PDF 并挂载…", "warn");
+              self.setStatus("正在将 Word 文件转为 PDF…", "warn");
             }
             const res = await self.session.ingestCapturedPDF?.({
               bytes,
@@ -552,12 +545,11 @@
               url: urlSpec,
               contentType: isWordStream ? contentType : "application/pdf",
             });
-            const kind = self.kindLabel();
             if (res?.success) {
               self.setStatus(
                 isFT
-                  ? `✓ 已捕获并挂载${kind}：${res.filename}，即将自动关闭…`
-                  : `✓ 已捕获并挂载 ${kind}：${res.filename}（共已下载 ${self.session.downloadedCount || 1} 个，可继续点击其他 SI 或点「完成 / 关闭」）`,
+                  ? `已添加 ${res.filename}`
+                  : `已添加 ${res.filename}。可继续下载其他 SI。`,
                 "ok"
               );
               if (
@@ -569,8 +561,10 @@
                   self.closeDialog();
                 }, 650);
               }
+            } else if (res?.wrongKind) {
+              self.showWrongKind();
             } else if (res?.skipped) {
-              self.setStatus(`＝ 该${kind}已存在于当前条目中（${res.filename}），已自动跳过重复。`, "ok");
+              self.setStatus("已有相同文件，已跳过。", "ok");
               if (isFT) {
                 window.setTimeout(() => {
                   self.closeDialog();
@@ -579,7 +573,7 @@
             }
           } catch (e) {
             Zotero.logError(e);
-            self.setStatus(`保存捕获的 PDF 失败：${e.message || e}`, "error");
+            self.setStatus(`保存附件失败：${e.message || e}`, "error");
           }
         },
       };
@@ -615,7 +609,7 @@
                 domLinks.push({
                   url: abs,
                   label: (el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 200),
-                  context: (el.parentElement?.textContent || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 500),
+                  context: this.session.extractNodeContext(el).slice(0, 500),
                   download: el.getAttribute("download") || "",
                   rel: el.getAttribute("rel") || "",
                 });
@@ -666,7 +660,6 @@
     async onExtractClick() {
       if (this.busy) return;
       const btn = document.getElementById("si-btn-extract");
-      const isFT = this.isFulltextMode();
       const kind = this.kindLabel();
       this.busy = true;
       btn.disabled = true;
@@ -676,50 +669,31 @@
         const hasContent = Boolean((snap?.html || "").trim() || (snap?.bodyText || "").trim() || (snap?.title || "").trim());
         if (!hasContent) {
           this.highlightSystemBrowserButton();
-          this.setStatus(
-            "下方页面尚未加载完成或被验证脚本阻塞。若一直转圈无勾选框，请直接点上方「系统浏览器打开（监听下载）」在 Chrome/Safari 中完成验证并自动挂载。",
-            "error"
-          );
+          this.setStatus("页面尚未加载完成，请稍后重试或用浏览器打开。", "error");
           return;
         }
         if (this.session.isChallengeSnapshot?.(snap)) {
           this.highlightSystemBrowserButton();
-          this.setStatus(
-            "当前页面仍处于人机验证或登录页。若一直转圈未出现勾选框，请直接点上方「系统浏览器打开（监听下载）」由 Chrome/Safari 完成验证并自动捕获 PDF。",
-            "error"
-          );
+          this.setStatus("请先登录或完成验证。若页面无响应，可用浏览器打开。", "error");
           return;
         }
-        this.setStatus(
-          isFT
-            ? "正在扫描当前已认证页面中的正文 PDF 直链并下载…"
-            : "正在扫描当前已认证页面中的补充材料（支持 PDF 及 Word 自动转 PDF）…",
-          "warn"
-        );
+        this.setStatus(`正在查找${kind}…`, "warn");
         const result = await this.session.extractAndDownloadFromAuthBrowser(this.browser, snap);
         if (result?.downloaded > 0) {
-          this.setStatus(
-            `✓ 成功下载并挂载 ${result.downloaded} 个${kind}：${result.names.join("；")}`,
-            "ok"
-          );
+          this.setStatus(`已添加 ${result.names.join("、")}`, "ok");
           window.setTimeout(() => {
             this.closeDialog();
           }, 650);
         } else if (result?.skipped > 0 && !result?.failed) {
-          this.setStatus(`＝ 当前条目已包含页面上的全部 ${result.skipped} 个${kind}，无需重复下载。`, "ok");
+          this.setStatus(`已有 ${result.skipped} 个相同文件。`, "ok");
           window.setTimeout(() => {
             this.closeDialog();
           }, 650);
         } else if (result?.streamingInProgress) {
-          this.setStatus(result.reason || `正在浏览器内加载${kind}文件流并自动捕获，请稍候…`, "warn");
+          this.setStatus(result.reason || `正在下载${kind}…`, "warn");
         } else {
-          const detail = result?.reason || (isFT ? "未在当前页面识别到正文 PDF 直链" : "未在当前页面识别到可直连的 SI PDF / Word 文档");
-          this.setStatus(
-            isFT
-              ? `自动提取未拿到正文 PDF（${detail}）。请直接在下方网页点击 Download PDF 按钮自动捕获，或点上方「系统浏览器打开（监听下载）」。`
-              : `自动提取未拿到补充材料（${detail}）。您可以直接在下方网页点击 Supporting Information 链接（PDF / Word 均会自动捕获转存），或点上方「系统浏览器打开（监听下载）」。`,
-            "error"
-          );
+          const detail = result?.reason || `未找到${kind}链接`;
+          this.setStatus(`${detail}。可直接点击网页中的下载链接，或用浏览器打开。`, "error");
         }
       } catch (e) {
         Zotero.logError(e);
@@ -755,10 +729,7 @@
         btn.classList.remove("si-btn-primary");
         btn.classList.add("si-btn-success");
         btn.textContent = "正在监听 ~/Downloads…";
-        this.setStatus(
-          `已在系统默认浏览器打开页面。请在浏览器中认证并点击下载${this.kindLabel()}——下载到 ~/Downloads 后本窗口会自动复制到当前 Zotero 条目（保留原下载文件）！`,
-          "ok"
-        );
+        this.setStatus(`请下载到 ~/Downloads。窗口关闭前会自动添加新文件，请勿同时下载其他文件。`, "ok");
 
         if (!this.downloadsTimer) {
           this.downloadsTimer = window.setInterval(() => this.pollSystemDownloads(downloadsDir), 1000);
@@ -810,8 +781,8 @@
           if (res?.success) {
             this.setStatus(
               isFT
-                ? `✓ 已从 ~/Downloads 自动捕获并挂载正文 PDF：${res.filename}，即将自动关闭…`
-                : `✓ 已从 ~/Downloads 自动捕获并挂载：${res.filename}（共已挂载 ${this.session.downloadedCount || 1} 个；如无更多文件可点「完成 / 关闭」）`,
+                ? `已添加 ${res.filename}`
+                : `已添加 ${res.filename}。可继续下载其他 SI。`,
               "ok"
             );
             if (isFT) {
@@ -820,8 +791,10 @@
               }, 650);
               return;
             }
+          } else if (res?.wrongKind) {
+            this.showWrongKind();
           } else if (res?.skipped) {
-            this.setStatus(`＝ 检测到 ${res.filename} 已存在于当前条目，跳过重复。`, "ok");
+            this.setStatus("已有相同文件，已跳过。", "ok");
           }
         }
       } catch (e) {
@@ -837,7 +810,7 @@
         const fp = Cc["@mozilla.org/filepicker;1"].createInstance(Ci.nsIFilePicker);
         fp.init(
           window.browsingContext,
-          isFT ? "选择要挂载到当前条目的正文 PDF" : "选择要挂载到当前条目的补充材料（PDF 或 Word 自动转 PDF）",
+          isFT ? "选择正文 PDF" : "选择补充材料",
           isFT ? Ci.nsIFilePicker.modeOpen : Ci.nsIFilePicker.modeOpenMultiple
         );
         if (isFT) {
@@ -860,7 +833,7 @@
         }
         if (!files.length) return;
 
-        let added = 0;
+        let wrongKind = false;
         const names = [];
         for (const p of files) {
           const res = await this.session.ingestLocalPDFFile?.(p, {
@@ -868,17 +841,20 @@
             sourceURL: document.getElementById("si-url-input").value.trim(),
           });
           if (res?.success) {
-            added++;
             names.push(res.filename);
+          } else if (res?.wrongKind) {
+            wrongKind = true;
           }
         }
-        if (added > 0) {
-          this.setStatus(`✓ 已手动挂载 ${added} 个${this.kindLabel()}：${names.join("；")}`, "ok");
+        if (names.length) {
+          this.setStatus(`已添加 ${names.join("、")}`, "ok");
           window.setTimeout(() => {
             this.closeDialog();
           }, 600);
+        } else if (wrongKind) {
+          this.showWrongKind();
         } else {
-          this.setStatus("所选文件已存在于当前条目或不是有效 PDF。", "warn");
+          this.setStatus("文件已存在或格式不支持。", "warn");
         }
       } catch (e) {
         this.setStatus(`选择本地文件失败：${e.message || e}`, "error");

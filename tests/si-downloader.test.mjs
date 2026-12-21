@@ -327,3 +327,63 @@ test("an ACS landing page supports title fallback when the API URL is generic", 
   const article = { id: 7, title, doi: "10.9999/dataset", url_public_html: "https://acs.figshare.com/articles/example/7" };
   assert.deepEqual(await searchFigshare(collection => collection ? [] : [article]), ["7"]);
 });
+
+function linkGroup(pairs, heading = "") {
+  const parentElement = {
+    textContent: [heading, ...pairs.map(([, label]) => label)].join(" "),
+    querySelectorAll: () => links,
+  };
+  const links = pairs.map(([url, textContent]) => ({
+    textContent, parentElement,
+    getAttribute: key => key === "href" ? url : "",
+  }));
+  return { querySelectorAll: sel => sel.startsWith("a[href],") || sel === 'a[href$=".pdf"]' ? links : [] };
+}
+
+test("adjacent full text and SI links keep their own labels in both directions", () => {
+  const base = "https://example.org/article";
+  for (const [main, si] of [["Download full text PDF", "paper_si_001.pdf"], ["Download PDF", "file.pdf"]]) {
+    const doc = linkGroup([["main.pdf", main], [si, "Supporting Information (PDF)"]]);
+    const collector = internal.createCollector(base);
+    internal.scanDocumentAndLinks(doc, "", base, collector);
+    assert.deepEqual(Array.from(collector.candidates, c => c.url), ["https://example.org/" + si]);
+    const full = internal.extractFulltextURLsFromHTML(doc, "", base, "Publisher", "");
+    assert.deepEqual(Array.from(full, c => c.url), ["https://example.org/main.pdf"]);
+  }
+});
+
+test("a single generic PDF in a supporting information block stays out of main candidates", () => {
+  const base = "https://example.org/article";
+  const doc = linkGroup([["file.pdf", "PDF"]], "Supporting Information");
+  const collector = internal.createCollector(base);
+  internal.scanDocumentAndLinks(doc, "", base, collector);
+  assert.equal(collector.candidates.length, 1);
+  assert.equal(internal.extractFulltextURLsFromHTML(doc, "", base, "Publisher", "").length, 0);
+});
+
+test("generic links in a multi-file SI section are never offered as the main PDF", () => {
+  const base = "https://example.org/article";
+  const doc = linkGroup([["one.pdf", "PDF"], ["two.pdf", "PDF"]]);
+  for (const node of doc.querySelectorAll("a[href], area[href]")) {
+    node.closest = sel => sel.includes(".supplementary-material") ? node.parentElement : null;
+  }
+  const collector = internal.createCollector(base);
+  internal.scanDocumentAndLinks(doc, "", base, collector);
+  assert.equal(collector.candidates.length, 2);
+  assert.equal(internal.extractFulltextURLsFromHTML(doc, "", base, "Publisher", "").length, 0);
+});
+
+test("Nature editorial files stay excluded even when a generic link or raw HTML repeats their URLs", () => {
+  const base = "https://www.nature.com/articles/test";
+  const url = i => "https://static-content.springer.com/esm/test_MOESM" + i + "_ESM.pdf";
+  const doc = linkGroup([
+    [url(1), "Supplementary Information"], [url(2), "PDF"], [url(2), "Reporting Summary"],
+    [url(3), "Transparent Peer Review File"], [url(4), "Supplementary Note on peer review"],
+  ]);
+  const collector = internal.createCollector(base);
+  const html = [1, 2, 3, 4].map(i => '<a href="' + url(i) + '">PDF</a>').join("");
+  internal.scanDocumentAndLinks(doc, html, base, collector, [
+    { url: url(5), label: "Peer Review File" }, { url: url(5), label: "PDF" },
+  ]);
+  assert.deepEqual(Array.from(collector.candidates, c => c.url), [url(1), url(4)]);
+});

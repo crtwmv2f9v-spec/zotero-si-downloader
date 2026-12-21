@@ -33,8 +33,6 @@ function createTaskPanel(doc, actions) {
   const numbers = element(toggle, "span", "numbers");
   const fold = element(toggle, "span", "fold");
   const close = button(header, "×", () => { host.hidden = true; }, "close");
-  close.title = "隐藏面板，下载会继续";
-  close.setAttribute("aria-label", close.title);
   const track = element(panel, "div", "track");
   const bar = element(track, "div", "bar");
   const body = element(panel, "div");
@@ -106,6 +104,8 @@ function createTaskPanel(doc, actions) {
     } else {
       heading.textContent = stopping ? "已停止" : pending ? "下载结束" : rows.length ? "已完成" : "下载任务";
     }
+    close.title = running ? "隐藏面板，下载会继续" : "隐藏面板";
+    close.setAttribute("aria-label", close.title);
     numbers.textContent = rows.length ? completed + " / " + rows.length : "";
     bar.style.width = (rows.length ? 100 * completed / rows.length : 0) + "%";
     summary.textContent = rows.length

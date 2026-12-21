@@ -7,7 +7,7 @@
         xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
         xmlns:html="http://www.w3.org/1999/xhtml"
         windowtype="zotero:siAuthViewer"
-        title="Supporting Information 人工认证与下载助手"
+        title="下载补充材料 SI"
         width="1120"
         height="780"
         style="min-width: 860px; min-height: 600px;"
@@ -166,11 +166,11 @@
         <html:span id="si-publisher-badge">Publisher</html:span>
         <html:span id="si-batch-badge"></html:span>
         <html:span id="si-paper-title">正在加载文献页面…</html:span>
-        <html:button id="si-btn-extract" class="si-btn si-btn-primary" type="button">已完成认证，提取并下载 SI PDF</html:button>
-        <html:button id="si-btn-sysbrowser" class="si-btn" type="button" title="调用 macOS 默认浏览器（复用已登录的校园网/机构账号）并自动监听 ~/Downloads 中的新 PDF">系统浏览器打开（监听下载）</html:button>
-        <html:button id="si-btn-pickfile" class="si-btn" type="button" title="直接选择本机已下载好的 SI 文档（PDF / Word / ZIP，Word 自动无损转 PDF）挂载到当前条目">选择本地 SI…</html:button>
-        <html:button id="si-btn-finish" class="si-btn" type="button">完成 / 关闭</html:button>
-        <html:button id="si-btn-stop-batch" class="si-btn si-btn-danger" type="button" style="display:none;" title="跳过本篇并终止后续批量队列">停止批量</html:button>
+        <html:button id="si-btn-extract" class="si-btn si-btn-primary" type="button">提取 SI</html:button>
+        <html:button id="si-btn-sysbrowser" class="si-btn" type="button" title="打开默认浏览器，自动添加下载目录中的新文件。请勿同时下载其他文件。">浏览器打开并监听下载</html:button>
+        <html:button id="si-btn-pickfile" class="si-btn" type="button" title="添加 PDF、Word 或 ZIP 中的补充材料">选择本地 SI…</html:button>
+        <html:button id="si-btn-finish" class="si-btn" type="button">关闭</html:button>
+        <html:button id="si-btn-stop-batch" class="si-btn si-btn-danger" type="button" style="display:none;" title="停止当前和后续任务">停止全部</html:button>
       </html:div>
       <html:div class="si-row">
         <html:button id="si-btn-back" class="si-btn" type="button" title="后退">◀</html:button>
@@ -180,7 +180,7 @@
         <html:button id="si-btn-go" class="si-btn" type="button">前往</html:button>
       </html:div>
       <html:div class="si-row">
-        <html:div id="si-status-box">请在下方页面完成人机验证或机构登录；您也可以直接点击网页中的 Supporting Information 链接（PDF 或 Word 文档均会自动捕获挂载为 PDF）。</html:div>
+        <html:div id="si-status-box">请打开网页中的补充材料链接，或登录后点击「提取 SI」。</html:div>
       </html:div>
     </html:div>
 
