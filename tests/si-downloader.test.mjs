@@ -1,86 +1,6 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import vm from "node:vm";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(__dirname, "..");
-
-function loadInternal() {
-  const source = fs.readFileSync(path.join(ROOT, "content/scripts/si-downloader.js"), "utf8");
-  const context = {
-    Components: { classes: {}, interfaces: {}, results: {} },
-    Services: {},
-    ChromeUtils: {},
-    IOUtils: {},
-    PathUtils: {
-      join: (...parts) => path.join(...parts),
-      parent: (p) => path.dirname(p),
-      filename: (p) => path.basename(p),
-    },
-    Zotero: {
-      debug() {},
-      logError() {},
-      File: {
-        getValidFileName(name) {
-          return String(name || "")
-            .replace(/[<>:"/\\|?*\u0000-\u001F]/g, "_")
-            .replace(/[. ]+$/g, "");
-        },
-      },
-      Items: {
-        get() {
-          return [];
-        },
-      },
-    },
-    URL,
-    TextDecoder,
-    TextEncoder,
-    Uint8Array,
-    Set,
-    Map,
-    Promise,
-    Date,
-    Math,
-    JSON,
-    RegExp,
-    Array,
-    Object,
-    String,
-    Number,
-    Boolean,
-    Error,
-    encodeURIComponent,
-    decodeURIComponent,
-  };
-  vm.runInNewContext(source, context, { filename: "content/scripts/si-downloader.js" });
-  return context.Zotero.SIDownloader._internal;
-}
-
-function makeItem(fields = {}) {
-  return {
-    getField(key) {
-      return fields[key] || "";
-    },
-    getAttachments() {
-      return [];
-    },
-  };
-}
-
-function makeAttachment({ title = "", url = "", filename = "" } = {}) {
-  return {
-    getField(key) {
-      if (key === "title") return title;
-      if (key === "url") return url;
-      return "";
-    },
-    attachmentFilename: filename,
-  };
-}
+import { loadInternal, makeItem, makeAttachment } from "./helpers.mjs";
 
 const internal = loadInternal();
 
@@ -262,10 +182,6 @@ test("isChallengeText flags Cloudflare challenge but preserves real pages contai
   );
 });
 
-// ---------------------------------------------------------------------------
-// Documented regression cases for upcoming fixes (marked todo until fixed)
-// ---------------------------------------------------------------------------
-
 test("isLikelySIChild distinguishes Silicon (Si) paper filenames from real SI attachments", () => {
   assert.equal(
     internal.isLikelySIChild(makeAttachment({ title: "全文", filename: "Li_2023_Si_nanowire.pdf" })),
@@ -295,12 +211,119 @@ test("buildArticleURLs maps non-PRL APS journals (e.g., PhysRevB -> prb)", () =>
   assert.ok(!urls.some((u) => u.includes("/prl/supplemental/")));
 });
 
-test(
-  "regression: isChallengeText should not false-positive on normal article HTML embedding recaptcha",
-  { todo: "Track for fix/zotero7-compat PR: guard against recaptcha widgets on real article pages" },
-  () => {
-    const articleHtml =
-      '<html><head><meta name="citation_title" content="Catalysis Study"></head><body><div class="g-recaptcha"></div><a href="/supp/si.pdf">Supporting Information</a></body></html>';
-    assert.equal(internal.isChallengeText("Catalysis Study", articleHtml), false);
+test("article metadata and an SI link distinguish an embedded widget from a challenge", () => {
+  const widget = '<div class="g-recaptcha"></div>';
+  const meta = '<meta name="citation_title" content="Catalysis Study">';
+  const link = '<a href="/supp/si.pdf">Supporting Information</a>';
+  const page = '<html><head>' + meta + '</head><body>' + widget + link + '</body></html>';
+  assert.equal(internal.isChallengeText("Catalysis Study", page), false);
+  assert.equal(internal.isChallengeText("", meta + widget), true);
+  assert.equal(internal.isChallengeText("", widget + link), true);
+  assert.equal(internal.isChallengeText("Just a moment...", page), true);
+  assert.equal(internal.isChallengeText("", page + "Verify you are human"), true);
+});
+
+test("silicon article titles stay eligible as main PDFs, including linked attachments", async () => {
+  const main = {
+    ...makeAttachment({ title: "Si nanowire photodetectors", filename: "paper.pdf" }),
+    isAttachment: () => true, attachmentLinkMode: 2, getFilePathAsync: async () => "/papers/paper.pdf",
+  };
+  const si = { ...main, ...makeAttachment({ title: "SI", filename: "s1.pdf" }) };
+  const io = { exists: async () => true, read: async () => Buffer.from("%PDF-1.7") };
+  const plugin = loadInternal({ attachments: [si, main], io });
+  const parent = { getAttachments: () => [1, 2] };
+  assert.equal((await plugin.hasValidMainPDF(parent)).attachment, main);
+  assert.equal((await plugin.locateMainAttachmentDirectory(parent)).anchorAttachment, main);
+  const state = await plugin.collectExistingState(parent);
+  assert.deepEqual([...state.siFilenames], ["s1.pdf"]);
+  assert.equal((await loadInternal({ attachments: [si], io }).hasValidMainPDF(parent)).exists, false);
+});
+
+test("Si is case-sensitive in article titles but explicit SI evidence still wins", () => {
+  for (const title of ["Si nanowire photodetectors", "Si-based emitters", "Si/C composites"]) {
+    assert.equal(internal.isLikelySIChild(makeAttachment({ title })), false, title);
   }
-);
+  for (const title of ["SI", "SI — Appendix", "SI for Article", "si.pdf", "ESI", "Supplementary Materials"]) {
+    assert.equal(internal.isLikelySIChild(makeAttachment({ title })), true, title);
+  }
+  assert.ok(internal.isLikelySIChild(makeAttachment({ title: "Si nanowires", filename: "test_si_001.pdf" })));
+  assert.ok(internal.isLikelySIChild(makeAttachment({ title: "Attachment", filename: "SI.pdf" })));
+});
+
+const doi = "10.1021/example.1";
+const title = "Synthesis of GaN nanocrystals";
+const fallback = { id: 1, title: "Supporting Information for " + title };
+const exact = { id: 2, resource_doi: " https://doi.org/10.1021/EXAMPLE.1 ", title: "Other label" };
+const conflict = { id: 3, resource_doi: doi + "0", resource_title: title, title: "Supporting Information" };
+
+async function searchFigshare(results, { articles = [], details = {} } = {}) {
+  const plugin = loadInternal({
+    async request(method, url, options) {
+      let data;
+      if (method === "POST") {
+        data = results(url.includes("/collections/"), JSON.parse(options.body).search_for);
+      } else if (url.includes("/collections/")) {
+        data = articles;
+      } else {
+        const id = url.split("/").pop();
+        data = { ...details[id], files: [{ name: "si.pdf", download_url: "https://ndownloader.figshare.com/files/" + id }] };
+      }
+      return { status: 200, responseText: JSON.stringify(data) };
+    },
+  });
+  const collector = plugin.createCollector("https://acs.figshare.com/");
+  await plugin.figshareSearchByDOIOrTitle(doi, title, collector, { count: 0 });
+  return Array.from(collector.candidates, c => c.url.split("/").pop());
+}
+
+test("Figshare prefers the parent DOI across endpoints and queries, even with a different title", async () => {
+  const ids = await searchFigshare((collection, query) =>
+    collection ? (query === title ? [exact] : []) : [fallback, conflict], { articles: [{ id: 4 }, conflict] });
+  assert.deepEqual(ids, ["4"]);
+});
+
+test("Figshare vetoes conflicting parent DOIs in search and article details", async () => {
+  const ids = await searchFigshare(collection => collection ? [] : [conflict, exact], { details: { 2: conflict } });
+  assert.deepEqual(ids, []);
+});
+
+test("Figshare fallback needs a supplemental signal and the whole normalized title", async () => {
+  const wrong = { id: 5, title: "Supporting Information", resource_title: "Synthesis of ZnO nanocrystals" };
+  const plain = { id: 6, title, url: "https://example.org/abstracts" };
+  assert.deepEqual(await searchFigshare(collection => collection ? [] : [wrong, plain, fallback]), ["1"]);
+});
+
+test("title fallback retains short scientific terms, numbers and non-Latin text", () => {
+  for (const [a, b] of [
+    [title, "Synthesis of ZnO nanocrystals"],
+    [title, title + " in water"],
+    ["Emission at 10 K", "Emission at 20 K"],
+    ["α phase of GaN", "β phase of GaN"],
+    ["", ""],
+  ]) assert.equal(internal.similarEnough(a, b), false, a);
+  assert.ok(internal.similarEnough("Supporting Information for " + title, title));
+  assert.ok(internal.similarEnough("GaN–based   emitters.", "GaN-based emitters"));
+  assert.ok(internal.similarEnough("TiO₂ 薄膜", "TiO2 薄膜"));
+});
+
+test("recognize prefixed and suffixed supplements even when imported as Full Text PDF", () => {
+  for (const filename of ["SI-2023-Example-Paper.pdf", "SI-Example-2023-Paper.pdf", "example_suppl.pdf"]) {
+    assert.equal(internal.isLikelySIChild(makeAttachment({ filename, title: "Full Text PDF" })), true, filename);
+  }
+  for (const filename of ["Si-2023-Example-Paper.pdf", "Si-based-cells.pdf", "SI-units.pdf"]) {
+    assert.equal(internal.isLikelySIChild(makeAttachment({ filename })), false, filename);
+  }
+});
+
+test("a conflicting DOI on a second search vetoes a previously unlabelled record", async () => {
+  const ids = await searchFigshare((collection, query) => {
+    if (collection) return [];
+    return query === doi ? [fallback] : [{ ...fallback, resource_doi: doi + "0" }];
+  });
+  assert.deepEqual(ids, []);
+});
+
+test("an ACS landing page supports title fallback when the API URL is generic", async () => {
+  const article = { id: 7, title, doi: "10.9999/dataset", url_public_html: "https://acs.figshare.com/articles/example/7" };
+  assert.deepEqual(await searchFigshare(collection => collection ? [] : [article]), ["7"]);
+});

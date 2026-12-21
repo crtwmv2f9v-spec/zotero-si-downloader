@@ -32,3 +32,51 @@
 python3 build_and_install.py
 # 生成 dist/zotero-si-downloader.xpi 并自动运行 XML + JS 语法校验
 ```
+
+## 准确性评测
+
+使用 Node.js 22。下列命令离线运行，不需要 Zotero 或第三方依赖。
+
+```bash
+node --test tests/*.test.mjs
+node scripts/benchmark.mjs --fixtures
+```
+
+### 固定样例基线
+
+18 个合成附件覆盖含 Si 的论文标题、常见出版商文件名和自定义 SI 命名。测试另用模拟 HTTP 响应验证 Figshare 的 DOI 优先级、合集成员和文件详情，并检查带验证码组件的文章页。
+
+| 附件分类错误 | 9fd786f | 本次修复 |
+| --- | ---: | ---: |
+| 正文被判为 SI | 3 / 7 | 0 / 7 |
+| SI 被判为正文 | 4 / 11 | 0 / 11 |
+
+这组回归样例专门覆盖已知错误，不能据此推算真实文献的误挂率。可在同一套样例上复测旧源码。脚本会执行指定文件，请仅使用可信版本。
+
+```bash
+base=$(mktemp)
+git show 9fd786f:content/scripts/si-downloader.js > "$base"
+node scripts/benchmark.mjs --fixtures "$base"
+rm "$base"
+```
+
+### 可选的本地只读评测
+
+Zotero 桌面端已开启本地 API 时，运行 `node scripts/benchmark.mjs --zotero`。也可在命令末尾传入可信的旧版 JS 路径。脚本只向本机 23119 端口发送 GET 请求，不跟随重定向，按需读取本地 PDF 前 1024 字节与 Zotero 已有的全文索引。只输出汇总，不保存文献清单、路径、索引或 PDF。
+
+- 在个人库期刊论文中，按插件识别的出版社类别和年份分组，组内按条目键排序，逐组轮取最多 150 篇。未识别的出版社共用一个类别。比较版本时请保持文库不变，出版社识别逻辑变化也可能影响抽样。
+- `withMain`、`withSI` 和 `withBoth` 按论文计数。跳过链接网址，仅检查 PDF 类型或扩展名的子附件。不可读文件和文件头异常单列。其余按插件规则分为 `main` 和 `si`，分别按附件计数。
+- 只检查索引前 3000 字符。出现父条目 DOI 计为 `parentSeen`。否则，规范化后至少 16 个字符的完整题名命中计为 `titleOnly`。有父 DOI 可比且仅出现一个不同 DOI 时，题名命中计为 `titleWithOtherDOI`，未命中计为 `otherOnly`。剩余计为 `unknown`。其他 DOI 可能来自引用，匹配也不能证明文件归属，需人工核对。
+- `p50Ms` 和 `p95Ms` 是单篇检查耗时，包含本地读取。`totalMs` 还包括枚举和抽样。以上口径均不测出版社下载成功率或 Zotero 写入结果。
+
+### 公开直链抽查
+
+可从下列开放文章页面分别选择正文 PDF 和指定的补充 PDF。只检查请求是否成功、文件头和内容是否相符。第三篇的第一份附件是图片，不能按顺序假定首个附件就是 SI PDF。
+
+| 文章 | 补充材料 | 本次直链结果 |
+| --- | --- | --- |
+| [PLOS ONE 0313713](https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0313713) | S1 File，s001 | 两份 PDF 均通过 |
+| [PLOS ONE 0154686](https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0154686) | S1 File，s001 | 两份 PDF 均通过 |
+| [PLOS ONE 0270164](https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0270164) | S1 File，s006 | 两份 PDF 均通过 |
+
+这里使用已知公开链接，未运行插件的自动发现、认证窗口或附件挂载流程。

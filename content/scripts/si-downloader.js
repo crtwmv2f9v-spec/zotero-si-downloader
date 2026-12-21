@@ -443,13 +443,19 @@
 
   function isChallengeText(title = "", htmlOrBody = "") {
     if (CHALLENGE_TITLE_RE.test(title)) return true;
-    if (CHALLENGE_HTML_RE.test(htmlOrBody)) {
-      // Only treat as blocking challenge if the page doesn't simultaneously contain real article SI anchors
-      if (!/MOESM\d*_ESM|ndownloader\.figshare\.com|ars\.els-cdn\.com\/content\/image\/1-s2\.0-[^"']+-mmc/i.test(htmlOrBody)) {
-        return true;
+    if (!CHALLENGE_HTML_RE.test(htmlOrBody)) return false;
+    if (/cf-browser-verification|cf_chl_opt|verify you are human|确认您是真人|enable javascript and cookies to continue|id=["']captcha-box["']/i.test(htmlOrBody)) {
+      return true;
+    }
+    // A widget may be embedded alongside actual article content.
+    if (/MOESM\d*_ESM|ndownloader\.figshare\.com|ars\.els-cdn\.com\/content\/image\/1-s2\.0-[^"']+-mmc/i.test(htmlOrBody)) return false;
+    if (/(?:g-recaptcha|h-captcha|turnstile)/i.test(htmlOrBody) &&
+        /<meta\b[^>]*\bname\s*=\s*["']citation_(?:title|doi)["']/i.test(htmlOrBody)) {
+      for (const [, href, label] of htmlOrBody.matchAll(/<a\b[^>]*\bhref\s*=\s*["']([^"'#]+)["'][^>]*>([^<]{0,200})/gi)) {
+        if (SI_URL_RE.test(href) || SI_TEXT_RE.test(label)) return false;
       }
     }
-    return false;
+    return true;
   }
 
   function isChallengeSnapshot(snap) {
@@ -892,11 +898,22 @@
     }
   }
 
-  async function addFigshareArticleFiles(articleID, collector, referrer, limiter) {
+  function parentDOI(value) {
+    return String(value || "").trim().replace(/^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)/i, "").toLowerCase();
+  }
+
+  // Figshare's own doi identifies the dataset. Only resource_doi identifies the paper.
+  function conflictingParent(record, doi) {
+    const resource = parentDOI(record?.resource_doi);
+    return doi && resource && resource !== parentDOI(doi);
+  }
+
+  async function addFigshareArticleFiles(articleID, collector, referrer, limiter, doi) {
     if (!articleID || limiter.count >= CONFIG.maxFigshareArticles) return;
     limiter.count++;
     try {
       const meta = await httpJSON(`https://api.figshare.com/v2/articles/${articleID}`, referrer);
+      if (conflictingParent(meta, doi)) return;
       const files = Array.isArray(meta?.files) ? meta.files : [];
       const pdfFiles = files.filter((f) => f?.download_url && /\.pdf$/i.test(f.name || ""));
       const wordFiles = pdfFiles.length ? [] : files.filter((f) => f?.download_url && /\.(?:docx?|rtf)$/i.test(f.name || ""));
@@ -916,17 +933,17 @@
     }
   }
 
-  async function expandFigshareURL(url, collector, limiter) {
+  async function expandFigshareURL(url, collector, limiter, doi) {
     const parsed = extractFigshareID(url);
     if (!parsed) return;
     if (parsed.type === "articles") {
-      await addFigshareArticleFiles(parsed.id, collector, url, limiter);
+      await addFigshareArticleFiles(parsed.id, collector, url, limiter, doi);
       return;
     }
     try {
       const list = await httpJSON(`https://api.figshare.com/v2/collections/${parsed.id}/articles?page_size=100`, url);
       for (const art of Array.isArray(list) ? list.slice(0, CONFIG.maxFigshareArticles) : []) {
-        await addFigshareArticleFiles(art.id, collector, url, limiter);
+        if (!conflictingParent(art, doi)) await addFigshareArticleFiles(art.id, collector, url, limiter, doi);
       }
     } catch (e) {
       log(`Figshare collection ${parsed.id} failed: ${e}`);
@@ -934,22 +951,32 @@
   }
 
   function similarEnough(a, b) {
-    const norm = (s) =>
-      String(s || "")
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, " ")
-        .trim();
-    const A = new Set(norm(a).split(/\s+/).filter((x) => x.length > 3));
-    const B = new Set(norm(b).split(/\s+/).filter((x) => x.length > 3));
-    if (!A.size || !B.size) return false;
-    let common = 0;
-    for (const w of A) if (B.has(w)) common++;
-    return common / Math.min(A.size, B.size) >= 0.7;
+    // Title-only fallback must preserve order, short formulas, numbers and Greek letters.
+    const norm = (value) => String(value || "")
+      .normalize("NFKC")
+      .trim()
+      .toLowerCase()
+      .replace(/<\/?(?:sub|sup|i|b)>/g, "")
+      .replace(/^(?:supporting|supplementary|supplemental)\s+(?:information|materials?)\s*(?:for\b|to\b|[:–—-])\s*/i, "")
+      .replace(/[\s,.:;‐‑–—-]+/gu, " ")
+      .trim();
+    const left = norm(a);
+    return !!left && left === norm(b);
   }
 
   async function figshareSearchByDOIOrTitle(doi, title, collector, limiter) {
     if (!doi && !title) return;
     const queries = [doi, title].filter(Boolean);
+    const fallback = new Map();
+    const exact = new Set();
+    const rejected = new Set();
+    async function expand(type, record) {
+      if (type === "articles") {
+        await addFigshareArticleFiles(record.id, collector, record.url_public_api || "https://acs.figshare.com/", limiter, doi);
+      } else {
+        await expandFigshareURL("https://acs.figshare.com/collections/x/" + record.id, collector, limiter, doi);
+      }
+    }
     const endpoints = [
       ["articles", "https://api.figshare.com/v2/articles/search"],
       ["collections", "https://api.figshare.com/v2/collections/search"],
@@ -968,20 +995,31 @@
           continue;
         }
         for (const r of Array.isArray(results) ? results : []) {
-          const rDOI = String(r.resource_doi || "").toLowerCase();
-          const exactDOI = doi && rDOI === doi.toLowerCase();
-          const titleMatch = !doi && title && similarEnough(r.resource_title || r.title, title);
-          const fallbackTitleWithDOI =
-            doi && !rDOI && title && similarEnough(r.resource_title || r.title, title) && /acs|supporting|supplement/i.test(`${r.url || ""} ${r.title || ""}`);
-          if (!exactDOI && !titleMatch && !fallbackTitleWithDOI) continue;
-          if (type === "articles") {
-            await addFigshareArticleFiles(r.id, collector, r.url_public_api || "https://acs.figshare.com/", limiter);
-          } else {
-            await expandFigshareURL(`https://acs.figshare.com/collections/x/${r.id}`, collector, limiter);
+          if (!r?.id) continue;
+          const key = type + "/" + r.id;
+          if (conflictingParent(r, doi)) {
+            rejected.add(key);
+            fallback.delete(key);
+            continue;
+          }
+          if (rejected.has(key)) continue;
+          if (doi && parentDOI(r.resource_doi)) {
+            if (!exact.has(key)) await expand(type, r);
+            exact.add(key);
+            continue;
+          }
+          const isSupplement = SI_TEXT_RE.test(r.title || "") ||
+            [r.url, r.url_public_html].some(url => /^https?:\/\/acs\.figshare\.com\//i.test(url || ""));
+          if (isSupplement && title && similarEnough(r.resource_title || r.title, title)) {
+            fallback.set(key, [type, r]);
           }
         }
       }
-      if (collector.candidates.some((c) => c.source === "figshare-api")) break;
+      if (collector.candidates.some((c) => c.source === "figshare-api")) return;
+    }
+    // Never mix a weaker title guess with a known DOI match, even if its files failed.
+    if (!exact.size) {
+      for (const [type, record] of fallback.values()) await expand(type, record);
     }
   }
 
@@ -1087,14 +1125,16 @@
   }
 
   const SI_FILENAME_RE =
-    /(?:supporting|supplementary|supplemental|supp(?:mat|info|data)|[-_.]si[-_.]?\d+|[-_.]si\.(?:pdf|docx?|rtf)$|-sup-\d+|moesm\d*_esm|-mmc\d+|[-_.]esm\.(?:pdf|docx?|rtf)$|[-_.]esi\.(?:pdf|docx?|rtf)$|[-_.]sm\.(?:pdf|docx?|rtf)$)/i;
+    /(?:supporting|supplementary|supplemental|supp(?:mat|info|data)|[-_.]suppl\.(?:pdf|docx?|rtf)$|[-_.]si[-_.]?\d+|[-_.]si\.(?:pdf|docx?|rtf)$|-sup-\d+|moesm\d*_esm|-mmc\d+|[-_.]esm\.(?:pdf|docx?|rtf)$|[-_.]esi\.(?:pdf|docx?|rtf)$|[-_.]sm\.(?:pdf|docx?|rtf)$)/i;
 
   function isLikelySIChild(att) {
     const title = att.getField?.("title") || "";
     const url = att.getField?.("url") || "";
     const fn = att.attachmentFilename || "";
-    if (/^Supporting Information\s+[—-]/i.test(title)) return true;
-    if (/^(?:SI|ESI|Supporting Information|Supplementary Information)\b/i.test(title)) return true;
+    // Mixed-case Si is the chemical symbol for silicon, often at the start of a title.
+    if (/^SI\b/.test(title) || /^si(?:\.(?:pdf|docx?|rtf))?$/i.test(title.trim())) return true;
+    if (/^si\.(?:pdf|docx?|rtf)$/i.test(fn)) return true;
+    if (/^SI[-_](?:[^-_]+[-_])?(?:19|20)\d{2}[-_]/.test(fn)) return true;
     if (SI_TEXT_RE.test(title)) return true;
     if (url && SI_URL_RE.test(url)) return true;
     if (fn && SI_FILENAME_RE.test(fn)) return true;
@@ -1720,7 +1760,7 @@
           const limiter = { count: 0 };
           for (const land of collector.candidates.filter((c) => c.landing).slice(0, CONFIG.maxLandingPages)) {
             if (/figshare\.com\/(?:articles|collections)/i.test(land.url)) {
-              await expandFigshareURL(land.url, collector, limiter);
+              await expandFigshareURL(land.url, collector, limiter, context.doi);
             } else {
               try {
                 const sub = await httpText(land.url, baseURL);
@@ -2028,7 +2068,7 @@
     // Expand landing pages (e.g. Figshare / supplemental subpages)
     for (const land of collector.candidates.filter((c) => c.landing).slice(0, CONFIG.maxLandingPages)) {
       if (/figshare\.com\/(?:articles|collections)/i.test(land.url)) {
-        await expandFigshareURL(land.url, collector, figshareLimiter);
+        await expandFigshareURL(land.url, collector, figshareLimiter, doi);
       } else {
         try {
           const sub = await httpText(land.url, land.referrer || "");
@@ -3941,6 +3981,8 @@
 
     // Expose internal helpers for deterministic automated testing
     _internal: {
+      similarEnough,
+      figshareSearchByDOIOrTitle,
       hasPDFMagic,
       hasWordOrRTFMagic,
       convertWordBytesToPDF,
