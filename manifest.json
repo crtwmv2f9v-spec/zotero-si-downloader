@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "name": "Zotero 正文与 SI PDF 一键下载",
   "version": "2.0.3",
-  "description": "双模一键下载：批量补全缺失正文 PDF（支持 Wiley TDM API、arXiv/EuropePMC/OpenAlex 免验证直下与认证流式捕获）+ 一键下载 Supporting Information PDF 到同目录（Word 自动无损转 PDF）。",
+  "description": "批量下载正文 PDF 和补充材料（SI），自动跳过已有文件。可在任务面板查看进度、停止或重试。",
   "author": "crtwmv2f9v-spec",
   "homepage_url": "https://github.com/crtwmv2f9v-spec/zotero-si-downloader",
   "icons": {

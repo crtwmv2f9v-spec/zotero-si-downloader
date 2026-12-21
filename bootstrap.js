@@ -15,7 +15,9 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
 
   const ctx = { id, version, rootURI };
   ctx._globalThis = ctx;
-  Services.scriptloader.loadSubScript(`${rootURI}content/scripts/si-downloader.js`, ctx);
+  for (const script of ["download-engine.js", "publishers.js", "download-tasks.js", "task-panel.js", "si-downloader.js"]) {
+    Services.scriptloader.loadSubScript(`${rootURI}content/scripts/${script}`, ctx);
+  }
   await Zotero.SIDownloader?.onStartup({ id, version, rootURI });
 }
 
