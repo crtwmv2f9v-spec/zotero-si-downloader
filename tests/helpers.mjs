@@ -2,12 +2,16 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 
-export function loadInternal({ request, attachments = [], io = {}, sourcePath, xhr, zotero = {} } = {}) {
+export function loadInternal(opts) {
+  return loadPlugin(opts)._internal;
+}
+
+export function loadPlugin({ request, attachments = [], io = {}, sourcePath, xhr, zotero = {}, services = {}, classes = {} } = {}) {
   const source = fs.readFileSync(sourcePath ?? new URL("../content/scripts/si-downloader.js", import.meta.url), "utf8");
   const context = {
     XMLHttpRequest: xhr,
-    Components: { classes: {}, interfaces: {}, results: {} },
-    Services: {},
+    Components: { classes, interfaces: {}, results: {} },
+    Services: services,
     ChromeUtils: {},
     IOUtils: io,
     PathUtils: {
@@ -55,12 +59,12 @@ export function loadInternal({ request, attachments = [], io = {}, sourcePath, x
     decodeURIComponent,
   };
   vm.createContext(context);
-  for (const name of ["download-engine.js", "publishers.js"]) {
+  for (const name of ["download-engine.js", "publishers.js", "download-tasks.js", "task-panel.js"]) {
     const filename = "content/scripts/" + name;
     vm.runInContext(fs.readFileSync(new URL("../" + filename, import.meta.url), "utf8"), context, { filename });
   }
   vm.runInContext(source, context, { filename: "content/scripts/si-downloader.js" });
-  return context.Zotero.SIDownloader._internal;
+  return context.Zotero.SIDownloader;
 }
 
 export function makeItem(fields = {}) {

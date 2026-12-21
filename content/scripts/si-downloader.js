@@ -1,4 +1,4 @@
-/* global createDownloadEngine, createPublishers, Services, ChromeUtils, Components, Zotero, IOUtils, PathUtils */
+/* global createDownloadTasks, createTaskPanel, createDownloadEngine, createPublishers, Services, ChromeUtils, Components, Zotero, IOUtils, PathUtils */
 (function () {
   const { classes: Cc, interfaces: Ci } = Components;
 
@@ -581,126 +581,167 @@
     });
   }
 
+  let activeAuth;
+
+  // The dialog and panel share one close path. Finish pending imports before advancing.
+  function runAuthWindow(parentItem, context, session, queue, names, directory = "") {
+    const win = Zotero.getMainWindow();
+    const main = session.mode === "fulltext";
+    Object.assign(session, {
+      publisher: context.publisher,
+      paperTitle: parentItem.getField("title") || "未命名条目",
+      initialURL: context.initialURL,
+      initialReason: context.reasonText,
+      blockedDirectCandidates: context.blockedCandidates || [],
+      autoCloseOnFirstStreamPDF: main || Boolean(context.directSinglePDFMode),
+      expectedMinCount: main ? 1 : context.blockedCandidates?.length || 1,
+      downloadedCount: 0, batchIndex: context.batchIndex || 1, batchTotal: context.batchTotal || 1,
+      stopBatchRequested: false, isChallengeSnapshot,
+    });
+    return new Promise(resolve => {
+      let closing = false;
+      let dialog;
+      let tracked;
+      const listener = {
+        onOpenWindow(xulWin) { tracked ||= xulWin; },
+        onCloseWindow(xulWin) {
+          if (xulWin === tracked) finish();
+          else if (dialog) {
+            try { if (xulWin?.docShell?.domWindow === dialog) finish(); } catch (_) {}
+          }
+        },
+      };
+      async function finish() {
+        if (closing) return;
+        closing = true;
+        win.clearTimeout(timer);
+        try { Services.wm.removeListener(listener); } catch (_) {}
+        if (activeAuth === session) activeAuth = null;
+        if (Zotero.SIDownloader?._pendingAuthSession === session) delete Zotero.SIDownloader._pendingAuthSession;
+        await queue.drain(15000);
+        resolve({ downloaded: names.length, names, directory, stopBatch: session.stopBatchRequested || engine.stopped });
+      }
+      session.onDialogClosed = finish;
+      session.focus = () => dialog?.focus();
+      session.dismiss = () => {
+        try { if (dialog && !dialog.closed) dialog.close(); } catch (_) {}
+        finish();
+      };
+      session.wrappedJSObject = session;
+      const timeout = Number(context.authTimeoutMs);
+      const timer = win.setTimeout(session.dismiss, timeout > 0 ? timeout : 600000);
+      activeAuth = session;
+      Zotero.SIDownloader._pendingAuthSession = session;
+      try {
+        Services.wm.addListener(listener);
+        const ww = Cc["@mozilla.org/embedcomp/window-watcher;1"].getService(Ci.nsIWindowWatcher);
+        dialog = ww.openWindow(
+          null, "chrome://zotero-si-downloader/content/auth-dialog.xhtml", "_blank",
+          "chrome,dialog=yes,close=yes,resizable=yes,centerscreen,width=1120,height=780", session
+        );
+      } catch (e) {
+        Zotero.logError(e);
+        finish();
+      }
+    });
+  }
+
   async function openInteractiveAuthDialog(parentItem, context) {
-    if (engine.stopped || !Zotero.SIDownloader) {
+    if (engine.cancelled || !Zotero.SIDownloader) {
       return { downloaded: 0, names: [], directory: "" };
     }
-    const win = Zotero.getMainWindow();
     const destination = await locateMainAttachmentDirectory(parentItem);
     const existing = await collectExistingState(parentItem);
+    if (engine.cancelled) return { downloaded: 0, names: [] };
     const sessionQueue = createSerialQueue();
 
-    return await new Promise((resolve) => {
-      let resolved = false;
-      let finishing = false;
-      const downloadedNames = [];
-
-      const finish = () => {
-        if (resolved) return;
-        resolved = true;
-        resolve({
-          downloaded: downloadedNames.length,
-          names: downloadedNames,
-          directory: destination?.directory || "",
-        });
-      };
-
-      const session = {
-        publisher: context.publisher,
-        paperTitle: parentItem.getField("title") || "未命名条目",
-        initialURL: context.initialURL,
-        initialReason: context.reasonText,
-        blockedDirectCandidates: context.blockedCandidates || [],
-        autoCloseOnFirstStreamPDF: Boolean(context.directSinglePDFMode),
-        expectedMinCount: context.blockedCandidates?.length || 1,
-        downloadedCount: 0,
-
-        isChallengeSnapshot,
-
-        ingestCapturedPDF({ bytes, filename, url }) {
-          return sessionQueue.run(async () => {
-            const freshDest = (await locateMainAttachmentDirectory(parentItem)) || destination;
-            const res = await saveWordFallbackOrPDF(
-              parentItem,
-              bytes,
-              filename || filenameFromURL(url, "Supporting_Information.pdf"),
-              url,
-              existing,
-              freshDest
-            );
-            if (res.success) {
-              this.downloadedCount++;
-              downloadedNames.push(res.filename);
-            }
-            return res;
-          });
-        },
-
-        ingestLocalPDFFile(filePath, opts = {}) {
-          return sessionQueue.run(async () => {
-            const bytes = await IOUtils.read(filePath);
-            const leaf = PathUtils.filename(filePath);
-            const freshDest = (await locateMainAttachmentDirectory(parentItem)) || destination;
-            let res;
-            if (/\.zip$/i.test(leaf) && bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b) {
-              const zres = await extractPDFsFromZipBytes(parentItem, bytes, opts.sourceURL || "", existing, freshDest);
-              if (zres.downloaded > 0) {
-                this.downloadedCount += zres.downloaded;
-                downloadedNames.push(...zres.names);
-                // Never delete the source ZIP: it may contain non-PDF scientific data (.xlsx, .cif, videos, etc.).
-                return { success: true, filename: zres.names.join("；") };
-              }
-              return { skipped: zres.skipped > 0, filename: leaf };
-            }
-            res = await saveWordFallbackOrPDF(
-              parentItem,
-              bytes,
-              leaf,
-              opts.sourceURL || "",
-              existing,
-              freshDest
-            );
-            if (res.success) {
-              this.downloadedCount++;
-              downloadedNames.push(res.filename);
-            }
-            return res;
-          });
-        },
-
-        async fetchCandidateViaAuthBrowser(browser, candidate, pageURL) {
-          const request = { ...candidate, referrer: pageURL || candidate.referrer };
+    const downloadedNames = [];
+    const session = {
+      mode: "si",
+      ingestCapturedPDF({ bytes, filename, url }) {
+        return sessionQueue.run(async () => {
           const freshDest = (await locateMainAttachmentDirectory(parentItem)) || destination;
-          return tryDownloadCandidateDirect(parentItem, request, existing, freshDest, browser);
-        },
+          const res = await saveWordFallbackOrPDF(
+            parentItem,
+            bytes,
+            filename || filenameFromURL(url, "Supporting_Information.pdf"),
+            url,
+            existing,
+            freshDest
+          );
+          if (res.success) {
+            this.downloadedCount++;
+            downloadedNames.push(res.filename);
+          }
+          return res;
+        });
+      },
 
-        tryQueuedCandidatesAfterAuth(browser, snap) {
-          return sessionQueue.run(async () => {
-            let count = 0;
-            let remaining = 0;
-            const names = [];
-            for (const cand of this.blockedDirectCandidates || []) {
-              const r = await this.fetchCandidateViaAuthBrowser(browser, cand, snap?.url || "");
-              if (r?.success) {
-                count++;
-                this.downloadedCount++;
-                downloadedNames.push(r.filename);
-                names.push(r.filename);
-              } else if (r?.downloaded > 0) {
-                count += r.downloaded;
-                this.downloadedCount += r.downloaded;
-                downloadedNames.push(...(r.names || []));
-                names.push(...(r.names || []));
-              } else if (!r?.skipped) {
-                remaining++;
-              }
+      ingestLocalPDFFile(filePath, opts = {}) {
+        return sessionQueue.run(async () => {
+          const bytes = await IOUtils.read(filePath);
+          const leaf = PathUtils.filename(filePath);
+          const freshDest = (await locateMainAttachmentDirectory(parentItem)) || destination;
+          let res;
+          if (/\.zip$/i.test(leaf) && bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b) {
+            const zres = await extractPDFsFromZipBytes(parentItem, bytes, opts.sourceURL || "", existing, freshDest);
+            if (zres.downloaded > 0) {
+              this.downloadedCount += zres.downloaded;
+              downloadedNames.push(...zres.names);
+              // Never delete the source ZIP: it may contain non-PDF scientific data (.xlsx, .cif, videos, etc.).
+              return { success: true, filename: zres.names.join("；") };
             }
-            return { downloaded: count, names, remaining };
-          });
-        },
+            return { skipped: zres.skipped > 0, filename: leaf };
+          }
+          res = await saveWordFallbackOrPDF(
+            parentItem,
+            bytes,
+            leaf,
+            opts.sourceURL || "",
+            existing,
+            freshDest
+          );
+          if (res.success) {
+            this.downloadedCount++;
+            downloadedNames.push(res.filename);
+          }
+          return res;
+        });
+      },
 
-        extractAndDownloadFromAuthBrowser(browser, snap) {
-          return sessionQueue.run(async () => {
+      async fetchCandidateViaAuthBrowser(browser, candidate, pageURL) {
+        const request = { ...candidate, referrer: pageURL || candidate.referrer };
+        const freshDest = (await locateMainAttachmentDirectory(parentItem)) || destination;
+        return tryDownloadCandidateDirect(parentItem, request, existing, freshDest, browser);
+      },
+
+      tryQueuedCandidatesAfterAuth(browser, snap) {
+        return sessionQueue.run(async () => {
+          let count = 0;
+          let remaining = 0;
+          const names = [];
+          for (const cand of this.blockedDirectCandidates || []) {
+            const r = await this.fetchCandidateViaAuthBrowser(browser, cand, snap?.url || "");
+            if (r?.success) {
+              count++;
+              this.downloadedCount++;
+              downloadedNames.push(r.filename);
+              names.push(r.filename);
+            } else if (r?.downloaded > 0) {
+              count += r.downloaded;
+              this.downloadedCount += r.downloaded;
+              downloadedNames.push(...(r.names || []));
+              names.push(...(r.names || []));
+            } else if (!r?.skipped) {
+              remaining++;
+            }
+          }
+          return { downloaded: count, names, remaining };
+        });
+      },
+
+      extractAndDownloadFromAuthBrowser(browser, snap) {
+        return sessionQueue.run(async () => {
           const baseURL = snap?.url || context.initialURL || "";
           const collector = createCollector(baseURL);
           const doc = snap?.html ? parseHTML(snap.html) : null;
@@ -771,7 +812,7 @@
           // Last-mile browser navigation trigger: ONLY if a genuine file download URL failed XHR due to cross-origin Turnstile
           if (!downloaded && pdfCandidates.length >= 1 && failed > 0) {
             const firstBlocked = pdfCandidates[0];
-            if (firstBlocked.url && firstBlocked.url !== baseURL.replace(/#.*$/, "")) {
+            if (!engine.cancelled && firstBlocked.url && firstBlocked.url !== baseURL.replace(/#.*$/, "")) {
               this.autoCloseOnFirstStreamPDF = pdfCandidates.length === 1;
               this.expectedMinCount = this.downloadedCount + 1;
               try {
@@ -797,77 +838,10 @@
             names,
             reason: pdfCandidates.length ? `识别 ${pdfCandidates.length} 个候选，下载失败 ${failed} 个` : "当前页面未检出可转换的 SI PDF / Word 文档",
           };
-          });
-        },
-
-        onDialogClosed() {
-          finishWithCleanup();
-        },
-      };
-
-      const timeoutMs = Number(context.authTimeoutMs) > 0 ? Number(context.authTimeoutMs) : 600000;
-      let dialogWin = null;
-      let trackedXulWin = null;
-
-      const wmListener = {
-        onOpenWindow(xulWin) {
-          trackedXulWin ||= xulWin;
-        },
-        onCloseWindow(xulWin) {
-          let isDialogWin = Boolean(trackedXulWin && xulWin === trackedXulWin);
-          if (!isDialogWin && dialogWin) {
-            try {
-              isDialogWin = xulWin?.docShell?.domWindow === dialogWin;
-            } catch (_) {}
-          }
-          if (isDialogWin) {
-            finishWithCleanup();
-          }
-        },
-      };
-      Services.wm.addListener(wmListener);
-
-      const origFinish = finish;
-      const finishWithCleanup = async () => {
-        if (finishing) return;
-        finishing = true;
-        win.clearTimeout(safetyTimer);
-        try {
-          Services.wm.removeListener(wmListener);
-        } catch (_) {}
-        if (Zotero.SIDownloader?._pendingAuthSession === session) {
-          delete Zotero.SIDownloader._pendingAuthSession;
-        }
-        await sessionQueue.drain(15000);
-        origFinish();
-      };
-
-      const safetyTimer = win.setTimeout(() => {
-        try {
-          if (dialogWin && !dialogWin.closed) dialogWin.close();
-        } catch (_) {}
-        finishWithCleanup();
-      }, timeoutMs);
-
-      session.onDialogClosed = () => {
-        finishWithCleanup();
-      };
-      session.wrappedJSObject = session;
-      Zotero.SIDownloader._pendingAuthSession = session;
-      const ww = Cc["@mozilla.org/embedcomp/window-watcher;1"].getService(Ci.nsIWindowWatcher);
-      try {
-        dialogWin = ww.openWindow(
-          null,
-          "chrome://zotero-si-downloader/content/auth-dialog.xhtml",
-          "_blank",
-          "chrome,dialog=yes,close=yes,resizable=yes,centerscreen,width=1120,height=780",
-          session
-        );
-      } catch (e) {
-        Zotero.logError(e);
-        finishWithCleanup();
-      }
-    });
+        });
+      },
+    };
+    return runAuthWindow(parentItem, context, session, sessionQueue, downloadedNames, destination?.directory);
   }
 
   async function probeElsevierComponents(parentItem, pii, referrer, existing, destination) {
@@ -878,6 +852,7 @@
     const exts = ["pdf", "docx", "doc"];
 
     for (let i = 1; i <= CONFIG.maxElsevierComponents; i++) {
+      if (engine.cancelled) break;
       let componentHit = false;
       for (const ext of exts) {
         const filename = `1-s2.0-${pii}-mmc${i}.${ext}`;
@@ -915,7 +890,7 @@
     let blocked = null;
     const pages = collector.candidates.filter(c => c.landing).slice(0, CONFIG.maxLandingPages);
     for (const page of pages) {
-      if (engine.stopped) break;
+      if (engine.cancelled) break;
       if (/figshare\.com\/(?:articles|collections)/i.test(page.url)) {
         await expandFigshareURL(page.url, collector, limiter, doi);
         continue;
@@ -993,6 +968,7 @@
     // Fast path 2: Fetch article / SI landing pages if we don't already have direct candidates
     if (!collector.candidates.some((c) => !c.landing && (c.ext === "pdf" || c.isWord))) {
       for (const u of urls) {
+        if (engine.cancelled) break;
         try {
           const resp = await httpText(u, originalURL || "");
           const doc = resp.text ? parseHTML(resp.text) : null;
@@ -1047,6 +1023,7 @@
     const blockedCandidates = [];
 
     for (const cand of pdfCandidates) {
+      if (engine.cancelled) break;
       const res = await tryDownloadCandidateDirect(parentItem, cand, existing, destination);
       if (res.success) {
         downloaded++;
@@ -1075,6 +1052,7 @@
 
     if (!downloaded && !blockedCandidates.length && zipCandidates.length) {
       for (const zc of zipCandidates) {
+        if (engine.cancelled) break;
         const res = await tryDownloadCandidateDirect(parentItem, zc, existing, destination);
         if (res.downloaded > 0) {
           downloaded += res.downloaded;
@@ -1106,6 +1084,9 @@
       }
     }
 
+    if (downloaded && (engine.cancelled || saveErrorMsg)) {
+      return { status: "partial", downloaded, message: saveErrorMsg || "已保存部分 SI，剩余任务已跳过" };
+    }
     if (downloaded > 0 && !blockedCandidates.length) {
       const locLabel = destination?.directory ? "同目录链接" : "条目附件";
       return {
@@ -1125,7 +1106,7 @@
 
     // Escalate to interactive manual authentication window when auth/challenge triggered OR when allowInteractiveFallback is enabled (default true on manual button click!)
     const shouldOpenInteractive =
-      options.allowInteractive !== false &&
+      !engine.cancelled && options.allowInteractive !== false &&
       (authTriggered || blockedCandidates.length > 0 || !fetchedAnyCleanPage || (!pdfCandidates.length && urls.length > 0));
 
     if (shouldOpenInteractive) {
@@ -1137,33 +1118,34 @@
         authReason ||
         `直接请求未在 ${publisher} 页面检出公开 SI PDF（可能需登录或动态加载）。您可在下方完成登录/验证并点「已完成认证」，或直接点击页面上的 SI PDF 链接自动捕获。`;
 
-      const authRes = await openInteractiveAuthDialog(parentItem, {
-        publisher,
-        doi,
-        initialURL: openURL,
-        reasonText,
-        blockedCandidates,
+      const context = {
+        publisher, doi, initialURL: openURL, reasonText, blockedCandidates,
         directSinglePDFMode: blockedCandidates.length === 1,
         authTimeoutMs: options.authTimeoutMs || 600000,
-      });
-
-      const totalDownloaded = downloaded + (authRes?.downloaded || 0);
-      const allNames = [...names, ...(authRes?.names || [])];
-      if (totalDownloaded > 0) {
-        const locLabel = (await locateMainAttachmentDirectory(parentItem))?.directory ? "同目录链接" : "条目附件";
-        return {
-          status: "ok",
-          downloaded: totalDownloaded,
-          message: `✓ ${publisher}｜人工认证后成功挂载 ${totalDownloaded} 个 SI PDF（${locLabel}）：${allNames.slice(0, 3).join("；")}`,
-        };
-      }
-      return {
-        status: "cancelled",
-        downloaded: 0,
-        message: `未新增 SI PDF（已关闭人工认证窗口）：${shortTitle}`,
       };
+      const authenticate = async (batchIndex, batchTotal) => {
+        const captured = await openInteractiveAuthDialog(parentItem, { ...context, batchIndex, batchTotal });
+        const total = downloaded + captured.downloaded;
+        const stopBatch = Boolean(captured.stopBatch);
+        if (total) {
+          const partial = captured.downloaded < blockedCandidates.length;
+          return {
+            status: partial ? "partial" : "ok", downloaded: total, stopBatch,
+            message: publisher + "｜已挂载 " + total + " 个 SI" + (partial ? "，仍有未完成的附件" : "") +
+              " · " + [...names, ...captured.names].slice(0, 3).join("；"),
+          };
+        }
+        return { status: stopBatch ? "stop_batch" : "cancelled", downloaded: 0, stopBatch, message: "已跳过 SI 认证" };
+      };
+      if (options.deferAuth) {
+        return { status: "needs_auth", downloaded, authenticate, publisher, doi, authURL: openURL, message: reasonText };
+      }
+      return authenticate(options.batchIndex || 1, options.batchTotal || 1);
     }
 
+    if (downloaded) {
+      return { status: "partial", downloaded, message: "已挂载部分 SI，仍有未完成的附件" };
+    }
     return {
       status: "none",
       downloaded: 0,
@@ -1342,95 +1324,77 @@
   }
 
   async function openFulltextInteractiveAuthDialog(parentItem, context) {
-    if (engine.stopped || !Zotero.SIDownloader) {
-      return { downloaded: 0, names: [], stopBatch: true };
+    if (engine.cancelled || !Zotero.SIDownloader) {
+      return { downloaded: 0, names: [], stopBatch: engine.stopped };
     }
-    const win = Zotero.getMainWindow();
     const existing = await collectExistingState(parentItem);
+    if (engine.cancelled) return { downloaded: 0, names: [] };
     const sessionQueue = createSerialQueue();
 
-    return await new Promise((resolve) => {
-      let resolved = false;
-      let finishing = false;
-      const downloadedNames = [];
+    const downloadedNames = [];
+    const session = {
+      mode: "fulltext",
+      ingestCapturedPDF({ bytes, filename, url }) {
+        return sessionQueue.run(async () => {
+          const res = await saveBytesAndAttachMainPDF(
+            parentItem,
+            bytes,
+            filename || filenameFromURL(url, "article.pdf"),
+            url,
+            existing
+          );
+          if (res.success) {
+            this.downloadedCount++;
+            downloadedNames.push(res.filename);
+          }
+          return res;
+        });
+      },
 
-      const session = {
-        mode: "fulltext",
-        publisher: context.publisher,
-        paperTitle: parentItem.getField("title") || "未命名条目",
-        initialURL: context.initialURL,
-        initialReason: context.reasonText,
-        blockedDirectCandidates: context.blockedCandidates || [],
-        autoCloseOnFirstStreamPDF: true,
-        expectedMinCount: 1,
-        downloadedCount: 0,
-        batchIndex: context.batchIndex || 1,
-        batchTotal: context.batchTotal || 1,
-        stopBatchRequested: false,
+      ingestLocalPDFFile(filePath, opts = {}) {
+        return sessionQueue.run(async () => {
+          const bytes = await IOUtils.read(filePath);
+          const leaf = PathUtils.filename(filePath);
+          const res = await saveBytesAndAttachMainPDF(
+            parentItem,
+            bytes,
+            leaf,
+            opts.sourceURL || "",
+            existing
+          );
+          if (res.success) {
+            this.downloadedCount++;
+            downloadedNames.push(res.filename);
+          }
+          return res;
+        });
+      },
 
-        isChallengeSnapshot,
+      async fetchCandidateViaAuthBrowser(browser, candidate, pageURL) {
+        const request = { ...candidate, referrer: pageURL || candidate.referrer };
+        return tryDownloadFulltextCandidateDirect(parentItem, request, existing, browser);
+      },
 
-        ingestCapturedPDF({ bytes, filename, url }) {
-          return sessionQueue.run(async () => {
-            const res = await saveBytesAndAttachMainPDF(
-              parentItem,
-              bytes,
-              filename || filenameFromURL(url, "article.pdf"),
-              url,
-              existing
-            );
-            if (res.success) {
+      tryQueuedCandidatesAfterAuth(browser, snap) {
+        return sessionQueue.run(async () => {
+          for (const cand of this.blockedDirectCandidates || []) {
+            if (cand.source === "wiley-tdm") continue;
+            const r = await this.fetchCandidateViaAuthBrowser(browser, cand, snap?.url || "");
+            if (r?.success) {
               this.downloadedCount++;
-              downloadedNames.push(res.filename);
+              downloadedNames.push(r.filename);
+              return { downloaded: 1, names: [r.filename], remaining: 0 };
             }
-            return res;
-          });
-        },
-
-        ingestLocalPDFFile(filePath, opts = {}) {
-          return sessionQueue.run(async () => {
-            const bytes = await IOUtils.read(filePath);
-            const leaf = PathUtils.filename(filePath);
-            const res = await saveBytesAndAttachMainPDF(
-              parentItem,
-              bytes,
-              leaf,
-              opts.sourceURL || "",
-              existing
-            );
-            if (res.success) {
-              this.downloadedCount++;
-              downloadedNames.push(res.filename);
+            if (r?.skipped) {
+              return { downloaded: 0, skipped: 1, names: [r.filename], remaining: 0 };
             }
-            return res;
-          });
-        },
+          }
+          return { downloaded: 0, names: [], remaining: 1 };
+        });
+      },
 
-        async fetchCandidateViaAuthBrowser(browser, candidate, pageURL) {
-          const request = { ...candidate, referrer: pageURL || candidate.referrer };
-          return tryDownloadFulltextCandidateDirect(parentItem, request, existing, browser);
-        },
-
-        tryQueuedCandidatesAfterAuth(browser, snap) {
-          return sessionQueue.run(async () => {
-            for (const cand of this.blockedDirectCandidates || []) {
-              if (cand.source === "wiley-tdm") continue;
-              const r = await this.fetchCandidateViaAuthBrowser(browser, cand, snap?.url || "");
-              if (r?.success) {
-                this.downloadedCount++;
-                downloadedNames.push(r.filename);
-                return { downloaded: 1, names: [r.filename], remaining: 0 };
-              }
-              if (r?.skipped) {
-                return { downloaded: 0, skipped: 1, names: [r.filename], remaining: 0 };
-              }
-            }
-            return { downloaded: 0, names: [], remaining: 1 };
-          });
-        },
-
-        extractAndDownloadFromAuthBrowser(browser, snap) {
-          return sessionQueue.run(async () => {
+      extractAndDownloadFromAuthBrowser(browser, snap) {
+        return sessionQueue.run(async () => {
           const baseURL = snap?.url || context.initialURL || "";
           const doc = snap?.html ? parseHTML(snap.html) : null;
           const extracted = extractFulltextURLsFromHTML(
@@ -1467,7 +1431,7 @@
 
           // Last-mile browser navigation so httpObserver intercepts the PDF stream directly
           const firstCand = merged[0];
-          if (firstCand?.url && firstCand.url !== baseURL.replace(/#.*$/, "")) {
+          if (!engine.cancelled && firstCand?.url && firstCand.url !== baseURL.replace(/#.*$/, "")) {
             try {
               browser.loadURI(Services.io.newURI(firstCand.url), {
                 triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
@@ -1490,86 +1454,10 @@
             names: [],
             reason: merged.length ? `尝试 ${merged.length} 个候选链接均被拦截` : "未在当前页面识别到正文 PDF 链接",
           };
-          });
-        },
-
-        onDialogClosed() {
-          finishWithCleanup();
-        },
-      };
-
-      const finish = () => {
-        if (resolved) return;
-        resolved = true;
-        resolve({
-          downloaded: downloadedNames.length,
-          names: downloadedNames,
-          stopBatch: Boolean(session.stopBatchRequested || engine.stopped),
         });
-      };
-
-      const timeoutMs = Number(context.authTimeoutMs) > 0 ? Number(context.authTimeoutMs) : 600000;
-      let dialogWin = null;
-      let trackedXulWin = null;
-
-      const wmListener = {
-        onOpenWindow(xulWin) {
-          trackedXulWin ||= xulWin;
-        },
-        onCloseWindow(xulWin) {
-          let isDialogWin = Boolean(trackedXulWin && xulWin === trackedXulWin);
-          if (!isDialogWin && dialogWin) {
-            try {
-              isDialogWin = xulWin?.docShell?.domWindow === dialogWin;
-            } catch (_) {}
-          }
-          if (isDialogWin) {
-            finishWithCleanup();
-          }
-        },
-      };
-      Services.wm.addListener(wmListener);
-
-      const finishWithCleanup = async () => {
-        if (finishing) return;
-        finishing = true;
-        win.clearTimeout(safetyTimer);
-        try {
-          Services.wm.removeListener(wmListener);
-        } catch (_) {}
-        if (Zotero.SIDownloader?._pendingAuthSession === session) {
-          delete Zotero.SIDownloader._pendingAuthSession;
-        }
-        await sessionQueue.drain(15000);
-        finish();
-      };
-
-      const safetyTimer = win.setTimeout(() => {
-        try {
-          if (dialogWin && !dialogWin.closed) dialogWin.close();
-        } catch (_) {}
-        finishWithCleanup();
-      }, timeoutMs);
-
-      session.onDialogClosed = () => {
-        finishWithCleanup();
-      };
-      session.wrappedJSObject = session;
-      Zotero.SIDownloader._pendingAuthSession = session;
-      const ww = Cc["@mozilla.org/embedcomp/window-watcher;1"].getService(Ci.nsIWindowWatcher);
-      try {
-        dialogWin = ww.openWindow(
-          null,
-          "chrome://zotero-si-downloader/content/auth-dialog.xhtml",
-          "_blank",
-          "chrome,dialog=yes,close=yes,resizable=yes,centerscreen,width=1120,height=780",
-          session
-        );
-      } catch (e) {
-        Zotero.logError(e);
-        finishWithCleanup();
-      }
-    });
+      },
+    };
+    return runAuthWindow(parentItem, context, session, sessionQueue, downloadedNames);
   }
 
   async function processFulltextForParentItem(parentItem, options = {}) {
@@ -1631,6 +1519,7 @@
     const blockedCandidates = [];
 
     for (const cand of candidates) {
+      if (engine.cancelled) break;
       const res = await tryDownloadFulltextCandidateDirect(parentItem, cand, existing);
       if (res.success) {
         return {
@@ -1708,8 +1597,8 @@
       preferredDirect?.url ||
       (doi ? `https://doi.org/${doi}` : originalURL);
 
-    if (options.allowInteractive === false) {
-      return {
+    if (options.allowInteractive === false || options.deferAuth) {
+      const probe = {
         status: authTriggered || openURL ? "needs_auth" : "none",
         downloaded: 0,
         itemID: parentItem.id,
@@ -1722,24 +1611,32 @@
         wileyTokenConfigured: Boolean(wileyToken),
         message: `⚠ ${publisher}｜需认证后捕获正文：${shortTitle}`,
       };
+      if (probe.status === "needs_auth" && options.allowInteractive !== false) {
+        if (!blockedCandidates.length && preferredDirect) probe.blockedCandidates = [preferredDirect];
+        probe.authenticate = (index, total) => authenticateMain(parentItem, probe, options, index, total);
+      }
+      return probe;
     }
+    return authenticateMain(parentItem, {
+      publisher, doi, title, authURL: openURL, wileyTokenConfigured: Boolean(wileyToken),
+      blockedCandidates: blockedCandidates.length ? blockedCandidates : preferredDirect ? [preferredDirect] : [],
+    }, options, options.batchIndex || 1, options.batchTotal || 1);
+  }
 
-    const reasonParts = [];
-    if (publisher === "Wiley" && !wileyToken) {
-      reasonParts.push("检测到 Wiley 人机验证（在「工具 → 配置 Wiley TDM Token」填入免费 Token 后可后台全自动直下）。");
-    } else {
-      reasonParts.push(`检测到 ${publisher} 人机验证 / 机构访问拦截。`);
+  async function authenticateMain(parentItem, probe, options, batchIndex, batchTotal) {
+    const { publisher, doi, title, authURL, blockedCandidates } = probe;
+    const shortTitle = title.slice(0, 52);
+    if (!options.forceRedownload && (await hasValidMainPDF(parentItem)).exists) {
+      return { status: "exists", downloaded: 0, message: "已有正文 PDF" };
     }
-    reasonParts.push("请在下方勾选验证——通过后正文 PDF 将自动流式截获挂载并切到下一篇；也可点「系统浏览器打开」用 Chrome 校园网自动接管。");
-
+    const reasonText = publisher === "Wiley" && !probe.wileyTokenConfigured
+      ? "请完成 Wiley 认证。也可以在工具菜单配置 Wiley TDM Token。"
+      : "请完成认证后打开正文 PDF，下载完成后会自动处理下一项。";
     const authRes = await openFulltextInteractiveAuthDialog(parentItem, {
       publisher,
       doi,
-      initialURL: openURL,
-      reasonText: reasonParts.join(""),
-      blockedCandidates: blockedCandidates.length ? blockedCandidates : preferredDirect ? [preferredDirect] : [],
-      batchIndex: options.batchIndex || 1,
-      batchTotal: options.batchTotal || 1,
+      initialURL: authURL,
+      reasonText, blockedCandidates, batchIndex, batchTotal,
       authTimeoutMs: options.authTimeoutMs || 600000,
     });
 
@@ -1859,8 +1756,17 @@
     }
   }
 
+  let panel;
+  const tasks = createDownloadTasks({
+    engine, processMain: processFulltextForParentItem, processSI: processParentItem,
+    closeAuth: () => activeAuth?.dismiss(),
+    update(model) {
+      try { panel?.update(model); } catch (e) { log(e); }
+    },
+  });
+
   const SIDownloader = {
-    running: false,
+    get running() { return tasks.running; },
     registeredMenuIDs: [],
     _readerToolbarListener: null,
 
@@ -1890,6 +1796,10 @@
     },
 
     async onMainWindowUnload(win) {
+      if (panel && panel.doc === win?.document) {
+        panel.remove();
+        panel = null;
+      }
       if (!win?.document) return;
       win.document.getElementById(TOOLBAR_BTN_ID)?.remove();
       win.document.getElementById(FULLTEXT_TOOLBAR_BTN_ID)?.remove();
@@ -1899,6 +1809,9 @@
 
     async onShutdown() {
       engine.stop();
+      activeAuth?.dismiss();
+      panel?.remove();
+      panel = null;
 
       for (const id of this.registeredMenuIDs) {
         try {
@@ -2122,6 +2035,16 @@
               icon: PDF_ICON_CHROME_URL,
               onShowing: (_event, context) => {
                 context?.menuElem?.removeAttribute?.("data-l10n-id");
+                context?.menuElem?.setAttribute?.("label", "下载正文和 SI");
+                context?.setVisible?.(resolveTargetParentItems().length > 0);
+              },
+              onCommand: () => this.runBothForSelection(),
+            },
+            {
+              menuType: "menuitem",
+              icon: PDF_ICON_CHROME_URL,
+              onShowing: (_event, context) => {
+                context?.menuElem?.removeAttribute?.("data-l10n-id");
                 context?.menuElem?.setAttribute?.("label", "补全缺失正文 PDF（自动直下 / 认证捕获）");
                 const targets = resolveTargetParentItems();
                 context?.setVisible?.(targets.length > 0);
@@ -2190,6 +2113,16 @@
               icon: PDF_ICON_CHROME_URL,
               onShowing: (_event, context) => {
                 context?.menuElem?.removeAttribute?.("data-l10n-id");
+                context?.menuElem?.setAttribute?.("label", "正文和 SI 下载任务");
+                context?.setVisible?.(true);
+              },
+              onCommand: () => this.showTasks(),
+            },
+            {
+              menuType: "menuitem",
+              icon: PDF_ICON_CHROME_URL,
+              onShowing: (_event, context) => {
+                context?.menuElem?.removeAttribute?.("data-l10n-id");
                 context?.menuElem?.setAttribute?.("label", "补全当前目录缺失正文 PDF");
                 context?.setVisible?.(true);
                 context?.setEnabled?.(true);
@@ -2219,193 +2152,55 @@
       }
     },
 
-    setButtonsBusy(busy) {
-      for (const win of Zotero.getMainWindows()) {
-        for (const id of [TOOLBAR_BTN_ID, FULLTEXT_TOOLBAR_BTN_ID]) {
-          const btn = win.document?.getElementById(id);
-          if (btn) {
-            btn.disabled = busy;
-            btn.style.opacity = busy ? "0.55" : "1";
-          }
+    showTasks() {
+      try {
+        const doc = Zotero.getMainWindow()?.document;
+        if (!doc) return;
+        if (panel?.doc !== doc) {
+          panel?.remove();
+          panel = createTaskPanel(doc, {
+            start: () => this.runBothForSelection(),
+            focusAuth: () => activeAuth?.focus(),
+            skip: tasks.skip,
+            stop: tasks.stop,
+            retry: rows => this.runTasks(rows.map(row => ({
+              item: Zotero.Items.get(row.itemID), kind: row.kind,
+            })), { retry: true }),
+          });
         }
-      }
-      for (const reader of Zotero.Reader?._readers || []) {
-        const btns = reader?._iframeWindow?.document?.querySelectorAll?.(`button.${READER_BTN_CLASS}`) || [];
-        for (const b of btns) {
-          b.disabled = busy;
-          b.style.opacity = busy ? "0.55" : "1";
-        }
+        panel.show(tasks.last);
+      } catch (e) {
+        log("Task panel unavailable: " + e);
       }
     },
 
-    async runFulltextForItems(targets, options = {}) {
-      if (this.running) {
-        if (!options.silent) {
-          showToast("PDF 下载进行中", "请等待当前文献的下载或认证完成后再操作。");
-        }
-        return { ok: false, busy: true };
-      }
-
-      const regularTargets = (targets || []).filter((it) => it?.isRegularItem?.() && !it.deleted);
-      if (!regularTargets.length) {
-        if (!options.silent) {
-          showToast("未找到可处理的文献条目", "请先选中文献，或选中一个包含文献的分类目录。", true);
-        }
-        return { ok: false, error: "no-targets", results: [] };
-      }
-
-      this.running = true;
-      this.setButtonsBusy(true);
-
-      const results = [];
-      const needsAuth = [];
-      let autoDownloaded = 0;
-      let authDownloaded = 0;
-      let alreadyExists = 0;
-
+    async runTasks(requests, options = {}) {
+      if (!options.silent) this.showTasks();
+      if (this.running) return { ok: false, busy: true };
       try {
-        // Pre-scan to count missing items so toast is crisp and accurate
-        const missingItems = [];
-        for (const item of regularTargets) {
-          if (!options.forceRedownload) {
-            const chk = await hasValidMainPDF(item);
-            if (chk.exists) {
-              alreadyExists++;
-              results.push({
-                status: "exists",
-                downloaded: 0,
-                itemID: item.id,
-                key: item.key,
-                title: item.getField("title") || "",
-                filename: chk.filename,
-              });
-              continue;
-            }
-          }
-          missingItems.push(item);
-        }
-
-        if (!missingItems.length) {
-          if (!options.silent) {
-            showToast(
-              "全部已有正文 PDF",
-              `已检查 ${regularTargets.length} 篇文献，均已有本地正文 PDF，无需重复下载。`
-            );
-          }
-          return {
-            ok: true,
-            total: regularTargets.length,
-            alreadyExists,
-            autoDownloaded: 0,
-            authDownloaded: 0,
-            needsAuthCount: 0,
-            results,
-          };
-        }
-
-        if (!options.silent) {
-          showToast(
-            `正在自动补全 ${missingItems.length} 篇缺失正文 PDF…`,
-            `已跳过 ${alreadyExists} 篇已有正文的文献；优先走 Wiley TDM / arXiv / EuropePMC / OA 直链。`
-          );
-        }
-
-        // Pass 1: Silent automatic fetch across ALL missing items (never interrupts user mid-batch)
-        for (const item of missingItems) {
-          if (engine.stopped) break;
-          const r = await processFulltextForParentItem(item, {
-            allowInteractive: false,
-            forceRedownload: Boolean(options.forceRedownload),
-          });
-          if (r.status === "ok") {
-            autoDownloaded += r.downloaded || 1;
-            results.push(r);
-          } else if (r.status === "exists") {
-            alreadyExists++;
-            results.push(r);
-          } else if (r.status === "needs_auth") {
-            needsAuth.push({ item, probe: r });
-          } else {
-            results.push(r);
+        const report = await tasks.run(requests, options);
+        if (!options.silent && !engine.stopped) {
+          if (report.error === "no-targets") {
+            showToast("请先选中文献", "在文献列表选中条目，或在阅读器里打开一篇论文。", true);
+          } else if (!panel) {
+            showToast("下载任务结束", "新增文件 " + report.totalDownloaded + " 个");
           }
         }
-
-        // Pass 2: Interactive auth stream-capture ONLY for blocked items (if interactive allowed)
-        let remainingNeedsAuth = [];
-        if (!engine.stopped && options.allowInteractive !== false && needsAuth.length > 0) {
-          for (let i = 0; i < needsAuth.length; i++) {
-            if (engine.stopped) break;
-            const { item, probe } = needsAuth[i];
-            const r = await processFulltextForParentItem(item, {
-              allowInteractive: true,
-              forceRedownload: Boolean(options.forceRedownload),
-              batchIndex: i + 1,
-              batchTotal: needsAuth.length,
-              authTimeoutMs: options.authTimeoutMs,
-            });
-            results.push(r);
-            if (r.status === "ok") {
-              authDownloaded += r.downloaded || 1;
-            } else {
-              remainingNeedsAuth.push(probe);
-            }
-            if (r.stopBatch || engine.stopped) {
-              for (let j = i + 1; j < needsAuth.length; j++) {
-                remainingNeedsAuth.push(needsAuth[j].probe);
-                results.push({ ...needsAuth[j].probe, status: "skipped_batch" });
-              }
-              break;
-            }
-          }
-        } else {
-          for (const entry of needsAuth) {
-            remainingNeedsAuth.push(entry.probe);
-            results.push(entry.probe);
-          }
-        }
-
-        const totalDownloaded = autoDownloaded + authDownloaded;
-        if (!options.silent) {
-          const summaryParts = [];
-          if (autoDownloaded) summaryParts.push(`自动直下 ${autoDownloaded} 篇`);
-          if (authDownloaded) summaryParts.push(`认证捕获 ${authDownloaded} 篇`);
-          if (alreadyExists) summaryParts.push(`原有跳过 ${alreadyExists} 篇`);
-          if (remainingNeedsAuth.length) summaryParts.push(`待补 ${remainingNeedsAuth.length} 篇`);
-          showToast(
-            totalDownloaded > 0 ? `正文 PDF 补全完成（新增 ${totalDownloaded} 篇）` : "正文 PDF 检查完成",
-            summaryParts.join(" · ") || `共处理 ${regularTargets.length} 篇`,
-            totalDownloaded === 0 && remainingNeedsAuth.length > 0
-          );
-        }
-
-        return {
-          ok: true,
-          total: regularTargets.length,
-          alreadyExists,
-          autoDownloaded,
-          authDownloaded,
-          totalDownloaded,
-          needsAuthCount: remainingNeedsAuth.length,
-          needsAuth: remainingNeedsAuth.map((x) => ({
-            itemID: x.itemID,
-            key: x.key,
-            publisher: x.publisher,
-            doi: x.doi,
-            title: x.title,
-            authURL: x.authURL,
-          })),
-          results,
-        };
+        return report;
       } catch (e) {
         Zotero.logError(e);
-        if (!options.silent) {
-          showToast("补全正文 PDF 出错", String(e?.message || e), true);
-        }
-        return { ok: false, error: String(e?.message || e), results };
-      } finally {
-        this.running = false;
-        this.setButtonsBusy(false);
+        if (!options.silent) showToast("下载任务出错", String(e?.message || e), true);
+        return { ok: false, error: String(e?.message || e) };
       }
+    },
+
+    runBothForSelection(explicitItemID = null, options = {}) {
+      const items = resolveTargetParentItems(explicitItemID);
+      return this.runTasks(items.flatMap(item => [{ item, kind: "main" }, { item, kind: "si" }]), options);
+    },
+
+    runFulltextForItems(targets, options = {}) {
+      return this.runTasks((targets || []).map(item => ({ item, kind: "main" })), options);
     },
 
     async runFulltextForSelection(explicitItemID = null, options = {}) {
@@ -2443,59 +2238,13 @@
     },
 
     async runForSelection(explicitItemID = null, options = {}) {
-      if (this.running) {
-        showToast("Supporting Information 下载进行中", "请等待当前文献的 SI 下载或认证完成后再操作。");
-        return { busy: true };
-      }
-
       const targets = resolveTargetParentItems(explicitItemID);
-      if (!targets.length) {
-        showToast("请先选中文献条目", "请在当前分类目录中选中一篇文献（或在 PDF 阅读器标签页内点击 SI 按钮）。", true);
-        return { error: "no-selection" };
+      const report = await this.runTasks(targets.map(item => ({ item, kind: "si" })), options);
+      if (report.error === "no-targets") report.error = "no-selection";
+      if (report.ok) {
+        report.targets = targets.map(item => ({ id: item.id, key: item.key, title: item.getField("title") }));
       }
-
-      this.running = true;
-      this.setButtonsBusy(true);
-
-      const summaries = [];
-      let totalDownloaded = 0;
-
-      try {
-        showToast(
-          "正在检索 Supporting Information PDF…",
-          targets.length === 1
-            ? `${targets[0].getField("title") || ""}`
-            : `共选中 ${targets.length} 篇文献条目`
-        );
-
-        for (const item of targets) {
-          if (engine.stopped) break;
-          const res = await processParentItem(item, options);
-          if (res?.message) summaries.push(res.message);
-          totalDownloaded += res?.downloaded || 0;
-        }
-
-        const anyError = summaries.some((m) => m.startsWith("✗"));
-        showToast(
-          totalDownloaded > 0 ? `SI PDF 下载完成（新增 ${totalDownloaded} 个）` : "SI PDF 检查完成",
-          summaries.join("\n"),
-          anyError && totalDownloaded === 0
-        );
-
-        return {
-          ok: true,
-          targets: targets.map((t) => ({ id: t.id, key: t.key, title: t.getField("title") })),
-          totalDownloaded,
-          summaries,
-        };
-      } catch (e) {
-        Zotero.logError(e);
-        showToast("下载 Supporting Information 失败", String(e?.message || e), true);
-        return { ok: false, error: String(e?.message || e) };
-      } finally {
-        this.running = false;
-        this.setButtonsBusy(false);
-      }
+      return report;
     },
 
     // Expose internal helpers for deterministic automated testing

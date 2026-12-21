@@ -185,10 +185,10 @@
         const idx = Number(this.session.batchIndex) || 1;
         const tot = Number(this.session.batchTotal);
         if (batchBadge) {
-          batchBadge.textContent = `待认证 ${idx} / ${tot}`;
+          batchBadge.textContent = (isFT ? "正文" : "SI") + ` 认证 ${idx} / ${tot}`;
           batchBadge.style.display = "inline-block";
         }
-        if (finishBtn) finishBtn.textContent = "跳过本篇";
+        if (finishBtn) finishBtn.textContent = "跳过当前任务";
         if (stopBatchBtn) stopBatchBtn.style.display = "inline-block";
       }
 

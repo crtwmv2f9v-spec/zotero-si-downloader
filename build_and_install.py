@@ -29,6 +29,8 @@ PACKAGE_ITEMS = [
     "content/scripts/auth-dialog.js",
     "content/scripts/download-engine.js",
     "content/scripts/publishers.js",
+    "content/scripts/download-tasks.js",
+    "content/scripts/task-panel.js",
     "content/scripts/si-downloader.js",
 ]
 

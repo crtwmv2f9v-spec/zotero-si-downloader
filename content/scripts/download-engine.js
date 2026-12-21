@@ -118,9 +118,10 @@ function createDownloadEngine({ isChallengeText, loginGate }) {
 
   const pending = new Set();
   let stopped = false;
+  let interrupted = false;
 
-  function stop() {
-    stopped = true;
+  function interrupt() {
+    interrupted = true;
     for (const cancel of pending) {
       try { cancel(); } catch (_) {}
     }
@@ -128,18 +129,18 @@ function createDownloadEngine({ isChallengeText, loginGate }) {
   }
 
   async function tracked(start) {
-    if (stopped) throw new Error("Plugin shutting down");
+    if (stopped || interrupted) throw new Error("Download cancelled");
     let cancel;
     const register = fn => {
       if (typeof fn !== "function") return;
       if (cancel) pending.delete(cancel);
       cancel = fn;
-      if (stopped) fn();
+      if (stopped || interrupted) fn();
       else pending.add(fn);
     };
     try {
       const result = await start(register);
-      if (stopped) throw new Error("Plugin shutting down");
+      if (stopped || interrupted) throw new Error("Download cancelled");
       return result;
     } finally {
       pending.delete(cancel);
@@ -288,7 +289,11 @@ function createDownloadEngine({ isChallengeText, loginGate }) {
   }
 
   return {
-    stop, get stopped() { return stopped; }, download, isAuthStatus, httpText, httpJSON, httpJSONQuiet,
+    stop() { stopped = true; interrupt(); },
+    interrupt, resume() { interrupted = false; },
+    get stopped() { return stopped; },
+    get cancelled() { return stopped || interrupted; },
+    download, isAuthStatus, httpText, httpJSON, httpJSONQuiet,
     hasPDFMagic, hasWordOrRTFMagic, WORD_EXT_SET, normalizeEscapes, cleanURL, extensionFromName,
     parseFilenameFromDisposition, filenameFromURL,
   };
