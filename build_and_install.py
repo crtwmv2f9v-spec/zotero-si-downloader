@@ -27,6 +27,8 @@ PACKAGE_ITEMS = [
     "content/icons/si-button.svg",
     "content/icons/pdf-button.svg",
     "content/scripts/auth-dialog.js",
+    "content/scripts/download-engine.js",
+    "content/scripts/publishers.js",
     "content/scripts/si-downloader.js",
 ]
 
@@ -72,7 +74,7 @@ def validate_sources(*, require_node: bool = False) -> dict:
     if require_node and not node:
         raise RuntimeError("Node.js is required (--require-node) for JS syntax validation, but `node` was not found in PATH")
     if node:
-        for rel in ("bootstrap.js", "content/scripts/auth-dialog.js", "content/scripts/si-downloader.js"):
+        for rel in (item for item in PACKAGE_ITEMS if item.endswith(".js")):
             proc = subprocess.run([node, "--check", str(ROOT / rel)], capture_output=True, text=True)
             if proc.returncode != 0:
                 raise RuntimeError(f"JS syntax error in {rel}:\n{proc.stderr}")

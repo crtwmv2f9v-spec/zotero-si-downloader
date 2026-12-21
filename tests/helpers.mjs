@@ -2,9 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 
-export function loadInternal({ request, attachments = [], io = {}, sourcePath } = {}) {
+export function loadInternal({ request, attachments = [], io = {}, sourcePath, xhr, zotero = {} } = {}) {
   const source = fs.readFileSync(sourcePath ?? new URL("../content/scripts/si-downloader.js", import.meta.url), "utf8");
   const context = {
+    XMLHttpRequest: xhr,
     Components: { classes: {}, interfaces: {}, results: {} },
     Services: {},
     ChromeUtils: {},
@@ -31,6 +32,7 @@ export function loadInternal({ request, attachments = [], io = {}, sourcePath } 
           return attachments;
         },
       },
+      ...zotero,
     },
     URL,
     TextDecoder,
@@ -52,7 +54,12 @@ export function loadInternal({ request, attachments = [], io = {}, sourcePath } 
     encodeURIComponent,
     decodeURIComponent,
   };
-  vm.runInNewContext(source, context, { filename: "content/scripts/si-downloader.js" });
+  vm.createContext(context);
+  for (const name of ["download-engine.js", "publishers.js"]) {
+    const filename = "content/scripts/" + name;
+    vm.runInContext(fs.readFileSync(new URL("../" + filename, import.meta.url), "utf8"), context, { filename });
+  }
+  vm.runInContext(source, context, { filename: "content/scripts/si-downloader.js" });
   return context.Zotero.SIDownloader._internal;
 }
 

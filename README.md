@@ -33,6 +33,12 @@ python3 build_and_install.py
 # 生成 dist/zotero-si-downloader.xpi 并自动运行 XML + JS 语法校验
 ```
 
+### 源码入口
+
+- `content/scripts/publishers.js` 负责识别出版社、查找正文与 SI 候选地址。
+- `content/scripts/download-engine.js` 负责发送和取消请求、判断响应与文件格式。
+- `content/scripts/si-downloader.js` 负责 Zotero 操作、附件去重与保存、认证和界面交互。
+
 ## 准确性评测
 
 使用 Node.js 22。下列命令离线运行，不需要 Zotero 或第三方依赖。

@@ -1,4 +1,4 @@
-/* global Services, ChromeUtils, Components, Zotero, IOUtils, PathUtils */
+/* global createDownloadEngine, createPublishers, Services, ChromeUtils, Components, Zotero, IOUtils, PathUtils */
 (function () {
   const { classes: Cc, interfaces: Ci } = Components;
 
@@ -11,81 +11,6 @@
   const ICON_CHROME_URL = "chrome://zotero-si-downloader/content/icons/si-button.svg";
   const PDF_ICON_CHROME_URL = "chrome://zotero-si-downloader/content/icons/pdf-button.svg";
   const WILEY_TDM_PREF = "extensions.zotero.siDownloader.wileyTdmToken";
-  const UNPAYWALL_EMAIL_PREF = "extensions.zotero.siDownloader.unpaywallEmail";
-
-  const APS_JOURNAL_SLUGS = {
-    physrevlett: "prl",
-    physreva: "pra",
-    physrevb: "prb",
-    physrevc: "prc",
-    physrevd: "prd",
-    physreve: "pre",
-    physrevx: "prx",
-    physrevapplied: "prapplied",
-    physrevmaterials: "prmaterials",
-    physrevfluids: "prfluids",
-    physrevresearch: "prresearch",
-    physrevaccelbeams: "prab",
-    physrevphyseducres: "prper",
-    prxquantum: "prxquantum",
-    prxenergy: "prxenergy",
-    prxlife: "prxlife",
-    revmodphys: "rmp",
-    physrev: "pr",
-  };
-
-  const PLAIN_UA_HOSTS = [
-    "challenges.cloudflare.com",
-    "pubs.acs.org",
-    "acs.figshare.com",
-    "ndownloader.figshare.com",
-    "onlinelibrary.wiley.com",
-    "advanced.onlinelibrary.wiley.com",
-    "chemistry-europe.onlinelibrary.wiley.com",
-    "chemrxiv.org",
-    "www.nature.com",
-    "link.springer.com",
-    "www.science.org",
-    "www.sciencedirect.com",
-    "ars.els-cdn.com",
-    "www.cell.com",
-    "pubs.rsc.org",
-    "www.rsc.org",
-    "www.tandfonline.com",
-    "iopscience.iop.org",
-    "academic.oup.com",
-    "pubs.aip.org",
-    "journals.aps.org",
-    "www.pnas.org",
-    "www.biorxiv.org",
-    "www.medrxiv.org",
-    "arxiv.org",
-  ];
-
-  const WILEY_DOI_PREFIX_RE = /^10\.(?:1002|1111|1029|1046|1155)\//i;
-  const OPEN_REPO_HOST_RE =
-    /(?:^|\.)(?:arxiv\.org|europepmc\.org|pmc\.ncbi\.nlm\.nih\.gov|ncbi\.nlm\.nih\.gov|zenodo\.org|osf\.io|hal\.science|archives-ouvertes\.fr|escholarship\.org|biorxiv\.org|medrxiv\.org|nature\.com|link\.springer\.com|mdpi\.com|frontiersin\.org)$/i;
-
-  const SI_TEXT_RE =
-    /(?:supporting|supplementary|supplemental)\s*(?:information|info|data|material|materials|file|files|pdf|document|note|notes|appendix|figures?|tables?)|electronic\s+supplementary\s*(?:information|material)?|additional\s+(?:file|files|data)|supplement\s*\d+|suppl(?:ement)?\.?\s*(?:data|info|pdf|material)|\b(?:ESI|ESM|SuppMat|SuppInfo)\b|multimedia\s+component|补充(?:信息|材料|数据|文件|附录)|支持(?:信息|材料)|附加(?:文件|材料)/i;
-
-  const SI_URL_RE =
-    /(?:supp(?:lement|lementary|lemental|data|info)|supporting|suppl_file|downloadSupplement|suppdata|mmc\d+|MOESM\d*_ESM|static-content\.springer\.com\/esm|ars\.els-cdn\.com\/content\/image|figshare\.com\/(?:articles|collections)|ndownloader\.figshare\.com\/files|\/esm\/|additional-file|\/doi\/suppl\/|[-_.]sm\.pdf|[-_.]si(?:[-_.\d]|\.pdf))/i;
-
-  const FULLTEXT_RE =
-    /(?:full[\s_-]*text|article[\s_-]*pdf|main[\s_-]*article|citation_pdf_url|\/doi\/pdf\/|\/doi\/epdf\/|\/content\/pdf\/10\.|\/pdfft\?|-main\.pdf)/i;
-
-  const WORD_EXT_SET = new Set(["docx", "doc", "rtf"]);
-
-  const NON_DOC_EXT_RE =
-    /\.(?:xlsx?|xls|pptx?|csv|tsv|txt|xml|html?|mp4|mov|avi|mpg|mpeg|webm|mp3|wav|cif|xyz|mol|sdf|png|jpe?g|gif|tif|tiff|svg|eps|ps|rar|7z|tar|gz|tgz|bz2|py|m|r|ipynb|mat)(?:[?#]|$)/i;
-
-  const NON_DOC_LABEL_RE =
-    /\b(?:movie|video|audio|spreadsheet|excel|xlsx|cif\s+file|crystallographic|powerpoint|pptx|csv\s+file|source\s+data\s*\(xlsx\)|high-res\s+image|full-size\s+image|download\s+full\s+issue)\b/i;
-
-  const NON_SI_URL_NOISE_RE =
-    /(?:\/vol\/\d+\/suppl\/|\/science\/journal\/[^/]+\/\d+\/suppl\/|\/suppl\/[A-Z0-9]{1,3}(?:[?#]|$)|\/journal\/[^/]+\/vol\/|service\.elsevier\.com|supporthub|what-is-this|creativecommons\.org|1-s2\.0-[A-Z0-9]+-(?:gr|fx|ga)\d+)/i;
-
   const CHALLENGE_TITLE_RE =
     /just a moment|请稍候|attention required|verify you are human|确认您是真人|security check|access denied|human verification|bot verification|cloudflare|ddos-guard|radware|institutional login|sign in/i;
 
@@ -100,21 +25,18 @@
     maxLandingPages: 10,
     maxFigshareArticles: 30,
     maxElsevierComponents: 10,
-    requestTimeout: 25000,
     prefixGenericFilenames: true,
   };
 
-  function hasWordOrRTFMagic(bytes) {
-    if (!bytes || bytes.length < 5) return false;
-    const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    // ZIP container (.docx): PK\x03\x04
-    if (arr[0] === 0x50 && arr[1] === 0x4b && arr[2] === 0x03 && arr[3] === 0x04) return true;
-    // OLE2 Compound Document (.doc): \xD0\xCF\x11\xE0
-    if (arr[0] === 0xd0 && arr[1] === 0xcf && arr[2] === 0x11 && arr[3] === 0xe0) return true;
-    // Rich Text Format (.rtf): {\rtf
-    if (arr[0] === 0x7b && arr[1] === 0x5c && arr[2] === 0x72 && arr[3] === 0x74 && arr[4] === 0x66) return true;
-    return false;
-  }
+  const engine = createDownloadEngine({ isChallengeText, loginGate: LOGIN_GATE_RE });
+  const { httpText, isAuthStatus, hasPDFMagic, hasWordOrRTFMagic, WORD_EXT_SET, normalizeEscapes,
+    cleanURL, extensionFromName, parseFilenameFromDisposition, filenameFromURL } = engine;
+  const {
+    PLAIN_UA_HOSTS, SI_TEXT_RE, SI_URL_RE, getPII, detectPublisher, buildArticleURLs,
+    createCollector, scanDocumentAndLinks, scanArticle, addWileyConstructedLinks, addElsevierConstructedLinks,
+    expandFigshareURL, figshareSearchByDOIOrTitle, similarEnough, addEuropePMCSupplements, prepareCandidates,
+    extractArxivID, collectFulltextCandidates, extractFulltextURLsFromHTML,
+  } = createPublishers(engine, CONFIG, log);
 
   async function findSofficeBinary() {
     const candidates = [
@@ -197,24 +119,6 @@
     Zotero.debug(`[SIDownloader] ${msg}`);
   }
 
-  function hasPDFMagic(bytes) {
-    if (!bytes || bytes.length < 5) return false;
-    const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    const limit = Math.min(arr.length - 5, 1024);
-    for (let i = 0; i <= limit; i++) {
-      if (
-        arr[i] === 0x25 &&
-        arr[i + 1] === 0x50 &&
-        arr[i + 2] === 0x44 &&
-        arr[i + 3] === 0x46 &&
-        arr[i + 4] === 0x2d
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   async function sha256HexFromBytes(bytes) {
     try {
       const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -238,77 +142,6 @@
     } catch (_) {
       return "";
     }
-  }
-
-  function normalizeEscapes(value) {
-    return String(value || "")
-      .replace(/\\u002[fF]/g, "/")
-      .replace(/\\u003[aA]/g, ":")
-      .replace(/\\u0026/g, "&")
-      .replace(/\\u003[dD]/g, "=")
-      .replace(/\\u002[dD]/g, "-")
-      .replace(/\\\//g, "/")
-      .replace(/&amp;/gi, "&")
-      .replace(/&#x2F;/gi, "/")
-      .replace(/&#47;/g, "/")
-      .replace(/&quot;/gi, '"')
-      .replace(/&#39;/g, "'")
-      .trim();
-  }
-
-  function cleanURL(value, baseURL = "") {
-    const raw = normalizeEscapes(value)
-      .replace(/^[\s"'`(<\[]+|[\s"'`)>\],;]+$/g, "")
-      .replace(/[.]+$/g, "");
-    // Reject empty, in-page fragment anchors (#sec36, #mmc1), and non-HTTP schemes
-    if (!raw || raw.startsWith("#") || /^(?:javascript:|mailto:|tel:|data:|blob:|about:)/i.test(raw)) return "";
-    try {
-      if (raw.startsWith("//")) return `https:${raw}`;
-      if (/^https?:\/\//i.test(raw)) return new URL(raw).href;
-      if (baseURL) return new URL(raw, baseURL).href;
-    } catch (_) {}
-    return "";
-  }
-
-  function extensionFromName(name) {
-    const clean = String(name || "").split(/[?#]/)[0].trim();
-    const m = clean.match(/\.([A-Za-z0-9]{1,8})$/);
-    return m ? m[1].toLowerCase() : "";
-  }
-
-  function parseFilenameFromDisposition(disp) {
-    if (!disp) return "";
-    const star = disp.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i);
-    if (star?.[1]) {
-      try {
-        return decodeURIComponent(star[1].trim().replace(/^["']|["']$/g, ""));
-      } catch (_) {}
-    }
-    const quoted = disp.match(/filename\s*=\s*"([^"]+)"/i);
-    if (quoted?.[1]) return quoted[1].trim();
-    const plain = disp.match(/filename\s*=\s*([^;\r\n]+)/i);
-    if (plain?.[1]) return plain[1].trim().replace(/^["']|["']$/g, "");
-    return "";
-  }
-
-  function filenameFromURL(rawURL, fallback = "") {
-    if (fallback && extensionFromName(fallback)) {
-      return normalizeEscapes(fallback).replace(/^.*[\\/]/, "");
-    }
-    try {
-      const u = new URL(rawURL);
-      for (const key of ["file", "filename", "download", "name", "attachment"]) {
-        const param = u.searchParams.get(key);
-        if (param && extensionFromName(param)) {
-          return decodeURIComponent(param).replace(/^.*[\\/]/, "");
-        }
-      }
-      const last = decodeURIComponent(u.pathname.split("/").filter(Boolean).pop() || "");
-      if (last && (extensionFromName(last) || last.length <= 120)) {
-        return last;
-      }
-    } catch (_) {}
-    return (fallback || "Supporting_Information.pdf").replace(/^.*[\\/]/, "");
   }
 
   function ensurePDFExtension(filename) {
@@ -359,88 +192,6 @@
     return m ? m[0].replace(/[\s.,;:)\]}]+$/g, "") : "";
   }
 
-  function getPII(item, extraHint = "") {
-    const candidates = [extraHint, item.getField("url"), item.getField("extra")];
-    try {
-      const attIDs = item.getAttachments?.() || [];
-      for (const att of Zotero.Items.get(attIDs)) {
-        candidates.push(att?.getField?.("url") || "");
-        candidates.push(att?.attachmentFilename || "");
-      }
-    } catch (_) {}
-    const text = candidates.filter(Boolean).join("\n");
-    const m1 = text.match(/\/pii\/([S0-9X()-]{10,25})/i);
-    if (m1?.[1]) return m1[1].replace(/[^A-Z0-9]/gi, "");
-    const m2 = text.match(/1-s2\.0-([S0-9X]{10,25})/i);
-    if (m2?.[1]) return m2[1].replace(/[^A-Z0-9]/gi, "");
-    return "";
-  }
-
-  function detectPublisher(item, doi, url) {
-    const s = `${doi} ${url} ${item.getField("libraryCatalog") || ""} ${item.getField("publicationTitle") || ""}`.toLowerCase();
-    if (/pubs\.acs\.org|^10\.1021\/|\b10\.1021\//.test(s)) return "ACS";
-    if (/wiley\.com|\b10\.1002\/|\b10\.1111\//.test(s)) return "Wiley";
-    if (/nature\.com|springer\.com|\b10\.1038\/|\b10\.1007\/|\b10\.1186\//.test(s)) return "Nature/Springer";
-    if (/sciencedirect\.com|elsevier|cell\.com|\b10\.1016\//.test(s)) return "Elsevier";
-    if (/science\.org|sciencemag\.org|\b10\.1126\//.test(s)) return "Science/AAAS";
-    if (/pubs\.rsc\.org|rsc\.org|\b10\.1039\//.test(s)) return "RSC";
-    if (/tandfonline\.com|\b10\.1080\//.test(s)) return "Taylor & Francis";
-    if (/iopscience\.iop\.org|\b10\.1088\//.test(s)) return "IOP";
-    if (/pubs\.aip\.org|aip\.scitation\.org|\b10\.1063\//.test(s)) return "AIP";
-    if (/journals\.aps\.org|\b10\.1103\//.test(s)) return "APS";
-    if (/academic\.oup\.com|\b10\.1093\//.test(s)) return "Oxford";
-    if (/pnas\.org|\b10\.1073\//.test(s)) return "PNAS";
-    if (/mdpi\.com|\b10\.3390\//.test(s)) return "MDPI";
-    if (/frontiersin\.org|\b10\.3389\//.test(s)) return "Frontiers";
-    if (/chemrxiv\.org|\b10\.26434\//.test(s)) return "ChemRxiv";
-    if (/arxiv\.org|\b10\.48550\/arxiv\./.test(s)) return "arXiv";
-    if (/biorxiv\.org|medrxiv\.org|\b10\.1101\//.test(s)) return "bioRxiv/medRxiv";
-    return "Publisher";
-  }
-
-  function buildArticleURLs(item, publisher, doi, originalURL) {
-    const urls = [];
-    const add = (v) => {
-      const u = cleanURL(v);
-      if (u) {
-        const noHash = u.split("#")[0];
-        if (!urls.includes(noHash)) urls.push(noHash);
-      }
-    };
-    add(originalURL);
-    const isLocalTestURL = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(originalURL);
-    if (doi && !isLocalTestURL && !doi.startsWith("10.9999/")) {
-      if (publisher === "ACS") {
-        add(`https://pubs.acs.org/doi/${doi}`);
-        add(`https://pubs.acs.org/doi/suppl/${doi}`);
-      } else if (publisher === "Wiley") {
-        const origin = /advanced\.onlinelibrary\.wiley\.com/i.test(originalURL)
-          ? "https://advanced.onlinelibrary.wiley.com"
-          : "https://onlinelibrary.wiley.com";
-        add(`${origin}/doi/${doi}`);
-        add(`${origin}/doi/full/${doi}`);
-      } else if (publisher === "Science/AAAS") {
-        add(`https://www.science.org/doi/${doi}`);
-        add(`https://www.science.org/doi/suppl/${doi}`);
-      } else if (publisher === "RSC") {
-        add(`https://pubs.rsc.org/en/content/articlelanding/${doi}`);
-      } else if (publisher === "Taylor & Francis") {
-        add(`https://www.tandfonline.com/doi/suppl/${doi}`);
-        add(`https://www.tandfonline.com/doi/full/${doi}`);
-      } else if (publisher === "PNAS") {
-        add(`https://www.pnas.org/doi/${doi}`);
-      } else if (publisher === "APS") {
-        const apsMatch = doi.match(/^10\.1103\/([A-Za-z]+)\./i);
-        const slug = apsMatch ? APS_JOURNAL_SLUGS[apsMatch[1].toLowerCase()] : "";
-        if (slug) {
-          add(`https://journals.aps.org/${slug}/supplemental/${doi}`);
-        }
-      }
-      add(`https://doi.org/${doi}`);
-    }
-    return urls;
-  }
-
   function isChallengeText(title = "", htmlOrBody = "") {
     if (CHALLENGE_TITLE_RE.test(title)) return true;
     if (!CHALLENGE_HTML_RE.test(htmlOrBody)) return false;
@@ -461,54 +212,6 @@
   function isChallengeSnapshot(snap) {
     if (!snap) return false;
     return isChallengeText(snap.title || "", `${snap.bodyText || ""}\n${(snap.html || "").slice(0, 40000)}`);
-  }
-
-  function getPlainUA() {
-    try {
-      const ua = Zotero.VersionHeader?.getPlainFirefoxUA?.();
-      if (ua) return ua;
-    } catch (_) {}
-    return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) Gecko/20100101 Firefox/140.0";
-  }
-
-  let shuttingDown = false;
-  const activeCancellers = new Set();
-
-  function cancelActiveRequests() {
-    for (const cancel of [...activeCancellers]) {
-      try {
-        cancel();
-      } catch (_) {}
-    }
-    activeCancellers.clear();
-  }
-
-  async function trackedHTTPRequest(method, url, options = {}) {
-    if (shuttingDown) {
-      const err = new Error("Plugin shutting down");
-      err.aborted = true;
-      throw err;
-    }
-    let cancelFn = null;
-    const wrappedOpts = {
-      ...options,
-      cancellerReceiver: (fn) => {
-        if (typeof fn !== "function") return;
-        cancelFn = fn;
-        if (shuttingDown) {
-          try {
-            fn();
-          } catch (_) {}
-        } else {
-          activeCancellers.add(fn);
-        }
-      },
-    };
-    try {
-      return await Zotero.HTTP.request(method, url, wrappedOpts);
-    } finally {
-      if (cancelFn) activeCancellers.delete(cancelFn);
-    }
   }
 
   function createSerialQueue() {
@@ -547,581 +250,9 @@
     };
   }
 
-  async function httpText(url, referrer = "", method = "GET", body = null) {
-    const headers = {
-      Accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
-      "User-Agent": getPlainUA(),
-    };
-    if (referrer) headers.Referer = referrer;
-    const options = {
-      timeout: CONFIG.requestTimeout,
-      responseType: "text",
-      followRedirects: true,
-      successCodes: false,
-      errorDelayMax: 0,
-      headers,
-    };
-    if (body != null) {
-      options.body = body;
-      options.headers["Content-Type"] = "application/json";
-    }
-    const resp = await trackedHTTPRequest(method, url, options);
-    return {
-      text: resp?.responseText ?? (typeof resp?.response === "string" ? resp.response : ""),
-      status: resp?.status || 0,
-      contentType: resp?.getResponseHeader?.("Content-Type") || "",
-      finalURL: resp?.responseURL || url,
-    };
-  }
-
-  async function httpJSON(url, referrer = "", method = "GET", payload = null) {
-    const res = await httpText(url, referrer, method, payload == null ? null : JSON.stringify(payload));
-    if (res.status < 200 || res.status >= 300) {
-      throw new Error(`HTTP ${res.status} for ${url}`);
-    }
-    return JSON.parse(res.text || "null");
-  }
-
-  async function httpBinary(url, referrer = "", extraHeaders = null, timeoutMs = 0) {
-    const headers = {
-      Accept: "application/pdf,application/octet-stream,*/*;q=0.8",
-      "User-Agent": getPlainUA(),
-    };
-    if (referrer) headers.Referer = referrer;
-    if (extraHeaders && typeof extraHeaders === "object") {
-      for (const [k, v] of Object.entries(extraHeaders)) {
-        if (v != null && String(v).trim()) headers[k] = String(v);
-      }
-    }
-    const resp = await trackedHTTPRequest("GET", url, {
-      timeout: timeoutMs > 0 ? timeoutMs : CONFIG.requestTimeout,
-      responseType: "arraybuffer",
-      followRedirects: true,
-      successCodes: false,
-      errorDelayMax: 0,
-      headers,
-    });
-    const buf = resp?.response;
-    return {
-      status: resp?.status || 0,
-      contentType: (resp?.getResponseHeader?.("Content-Type") || "").split(";")[0].trim().toLowerCase(),
-      contentDisposition: resp?.getResponseHeader?.("Content-Disposition") || "",
-      finalURL: resp?.responseURL || url,
-      bytes: buf ? new Uint8Array(buf) : new Uint8Array(0),
-    };
-  }
-
   function parseHTML(html) {
     const win = Zotero.getMainWindow();
     return new win.DOMParser().parseFromString(String(html || ""), "text/html");
-  }
-
-  function createCollector(baseURL) {
-    const candidates = [];
-    const seen = new Set();
-    const baseClean = String(baseURL || "").replace(/#.*$/, "");
-
-    function add(rawURL, opts = {}) {
-      if (!rawURL || String(rawURL).trim().startsWith("#")) return;
-      const url = cleanURL(rawURL, opts.baseURL || baseURL);
-      if (!url) return;
-      const urlNoHash = url.replace(/#.*$/, "");
-      // Never add the article HTML page itself or non-SI noise URLs
-      if (baseClean && urlNoHash === baseClean) return;
-      if (NON_SI_URL_NOISE_RE.test(urlNoHash)) return;
-
-      const context = `${opts.context || ""} ${opts.title || ""} ${opts.filename || ""}`.replace(/\s+/g, " ").trim();
-      const filename = filenameFromURL(url, opts.filename || "");
-      const ext = extensionFromName(filename);
-      const isArchive = ext === "zip";
-      const isWord = WORD_EXT_SET.has(ext);
-      const force = Boolean(opts.force);
-
-      // Reject explicit non-PDF / non-Word / non-ZIP extensions (e.g. .xlsx, .mp4, .jpg, .cif)
-      if (NON_DOC_EXT_RE.test(urlNoHash) || (ext && ext !== "pdf" && !isWord && !isArchive)) {
-        return;
-      }
-      // Reject ScienceDirect "Download all supplementary files" JS placeholder or obvious movie/excel links
-      if (!ext && !opts.landing && /download\s+all\s+supplementary\s+files/i.test(context)) {
-        return;
-      }
-      if (!ext && !opts.landing && NON_DOC_LABEL_RE.test(context) && !/\b(?:pdf|word|docx?)\b/i.test(context)) {
-        return;
-      }
-      if (FULLTEXT_RE.test(`${urlNoHash} ${context}`) && !/-mmc\d+/i.test(urlNoHash)) {
-        return;
-      }
-
-      const siSignal = force || SI_URL_RE.test(urlNoHash) || SI_TEXT_RE.test(context);
-      if (!siSignal) return;
-
-      const key = `${urlNoHash}|${filename.toLowerCase()}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-
-      const priority =
-        ext === "pdf" || /\bpdf\b/i.test(context)
-          ? 10
-          : isWord || /\bword\s+document\b/i.test(context)
-          ? 8
-          : isArchive
-          ? 2
-          : 5;
-
-      candidates.push({
-        url: urlNoHash,
-        title: opts.title || context.slice(0, 160) || "Supporting Information",
-        filename,
-        ext,
-        isWord,
-        isArchive,
-        landing: Boolean(opts.landing),
-        referrer: opts.referrer || baseURL,
-        source: opts.source || "page",
-        priority,
-      });
-    }
-
-    return { candidates, add };
-  }
-
-  function extractNodeContext(node) {
-    try {
-      let text = `${node.textContent || ""} ${node.getAttribute?.("aria-label") || ""} ${node.getAttribute?.("title") || ""} ${node.getAttribute?.("download") || ""}`;
-      let cur = node.parentElement;
-      for (let i = 0; cur && i < 4; i++, cur = cur.parentElement) {
-        const pt = (cur.textContent || "").replace(/\s+/g, " ").trim();
-        if (pt.length <= 650) text += ` ${pt}`;
-      }
-      return text.replace(/\s+/g, " ").slice(0, 1200);
-    } catch (_) {
-      return "";
-    }
-  }
-
-  function stripLargeDataURIs(raw) {
-    return String(raw || "").replace(/data:[^"'\s<>]{200,}/gi, "data:omitted");
-  }
-
-  function scanDocumentAndLinks(doc, rawHTML, baseURL, collector, domLinks = []) {
-    const specialSelectors = [
-      ".article_content-left .suppl-anchor",
-      "a[href*='/doi/suppl/']",
-      "a[href*='/suppl_file/']",
-      "a[href*='/action/downloadSupplement']",
-      "#supplementary-information a[href]",
-      ".c-article-supplementary__item a[href]",
-      ".supp-info a[href]",
-      "a[rel='supplemental-data']",
-      "a[href*='static-content.springer.com/esm']",
-      "a[href*='ars.els-cdn.com/content/image/'][href*='-mmc']",
-      "a[href*='-mmc']",
-      ".Appendices a[href]",
-      "a[href*='/suppdata/']",
-      "a[href*='figshare.com/articles']",
-      "a[href*='figshare.com/collections']",
-      "a[href*='ndownloader.figshare.com/files']",
-      ".supplementary-data a[href]",
-      ".supplementary-material a[href]",
-      ".wd-jnl-art-supp-media-link",
-      "a[href*='supplementary']",
-      "a[href*='supplemental']",
-      "a[href*='supporting']",
-    ];
-
-    if (doc) {
-      for (const selector of specialSelectors) {
-        let nodes = [];
-        try {
-          nodes = doc.querySelectorAll(selector);
-        } catch (_) {
-          continue;
-        }
-        for (const node of nodes) {
-          const raw = node.getAttribute("href") || node.href || "";
-          if (!raw) continue;
-          const ctx = extractNodeContext(node);
-          const fn = filenameFromURL(raw, node.getAttribute("download") || "");
-          const ext = extensionFromName(fn);
-          const isLanding =
-            /figshare\.com\/(?:articles|collections)|\/doi\/suppl\/[^/]+\/[^/]+\/?$/i.test(raw) ||
-            (!ext && /rel=["']?supplemental-data/i.test(node.outerHTML || ""));
-          collector.add(raw, {
-            baseURL,
-            context: ctx,
-            filename: node.getAttribute("download") || "",
-            title: (node.textContent || "").replace(/\s+/g, " ").trim(),
-            force: true,
-            landing: isLanding,
-            referrer: baseURL,
-            source: `selector:${selector}`,
-          });
-        }
-      }
-
-      let allNodes = [];
-      try {
-        allNodes = doc.querySelectorAll("a[href], [data-url], [data-href], [data-download-url], [data-pdf-url], [data-file]");
-      } catch (_) {}
-      for (const node of allNodes) {
-        const ctx = extractNodeContext(node);
-        for (const attr of ["href", "data-url", "data-href", "data-download-url", "data-pdf-url", "data-file"]) {
-          const raw = node.getAttribute?.(attr);
-          if (!raw) continue;
-          if (!SI_URL_RE.test(raw) && !SI_TEXT_RE.test(ctx)) continue;
-          const fn = filenameFromURL(raw, node.getAttribute?.("download") || "");
-          const ext = extensionFromName(fn);
-          const isLanding = /figshare\.com\/(?:articles|collections)|\/doi\/suppl\/[^/]+\/[^/]+\/?$/i.test(raw);
-          collector.add(raw, {
-            baseURL,
-            context: ctx,
-            filename: node.getAttribute?.("download") || "",
-            title: (node.textContent || "").replace(/\s+/g, " ").trim(),
-            force: SI_TEXT_RE.test(ctx),
-            landing: isLanding,
-            referrer: baseURL,
-            source: `attr:${attr}`,
-          });
-        }
-      }
-    }
-
-    for (const item of domLinks || []) {
-      const raw = item.url || "";
-      const ctx = `${item.label || ""} ${item.context || ""} ${item.download || ""}`;
-      if (!SI_URL_RE.test(raw) && !SI_TEXT_RE.test(ctx) && !/supplemental-data/i.test(item.rel || "")) continue;
-      const isLanding = /figshare\.com\/(?:articles|collections)|\/doi\/suppl\/[^/]+\/[^/]+\/?$/i.test(raw);
-      collector.add(raw, {
-        baseURL,
-        context: ctx,
-        filename: item.download || "",
-        title: item.label || "",
-        force: true,
-        landing: isLanding,
-        referrer: baseURL,
-        source: "live-dom",
-      });
-    }
-
-    if (rawHTML) {
-      const norm = normalizeEscapes(stripLargeDataURIs(rawHTML));
-      const patterns = [
-        /https?:\/\/[^\s"'<>()]{1,450}?(?:MOESM\d*_ESM\.(?:pdf|docx?)|suppl_file\/[^\s"'<>()]{1,220}\.(?:pdf|docx?)|downloadSupplement\?[^\s"'<>()]{1,300}|suppdata\/[^\s"'<>()]{1,220}\.(?:pdf|docx?)|ndownloader\.figshare\.com\/files\/\d+|figshare\.com\/(?:articles|collections)\/[^\s"'<>()]{1,260}|1-s2\.0-[A-Z0-9]+-mmc\d+\.(?:pdf|docx?|rtf)|[^\s"'<>()\/]{1,160}[-_.]sm\.(?:pdf|docx?))/gi,
-        /(?:^|["'=(])(\/(?:doi\/suppl|action\/downloadSupplement|suppdata)\/[^\s"'<>()]{1,350})/gi,
-        /1-s2\.0-[A-Z0-9]+-mmc\d+\.(?:pdf|docx?|rtf)/gi,
-      ];
-      for (const pat of patterns) {
-        let match;
-        while ((match = pat.exec(norm))) {
-          let m = match[1] || match[0];
-          if (/^1-s2\.0-/i.test(m)) m = `https://ars.els-cdn.com/content/image/${m}`;
-          else if (/^\/content\/image\//i.test(m)) m = `https://ars.els-cdn.com${m}`;
-          const isLanding = /figshare\.com\/(?:articles|collections)|\/doi\/suppl\/[^/]+\/[^/]+\/?$/i.test(m);
-          collector.add(m, {
-            baseURL,
-            context: `raw-html ${m}`,
-            force: true,
-            landing: isLanding,
-            referrer: baseURL,
-            source: "raw-html",
-          });
-        }
-      }
-    }
-  }
-
-  function addWileyConstructedLinks(html, baseURL, doi, collector) {
-    if (!doi || !html) return;
-    const raw = normalizeEscapes(stripLargeDataURIs(html));
-    const pdfNames = [...new Set(raw.match(/[A-Za-z0-9][A-Za-z0-9._-]{1,140}-sup-\d{1,4}(?:-[A-Za-z0-9._-]{1,120})?\.pdf/gi) || [])];
-    const wordNames = pdfNames.length
-      ? []
-      : [...new Set(raw.match(/[A-Za-z0-9][A-Za-z0-9._-]{1,140}-sup-\d{1,4}(?:-[A-Za-z0-9._-]{1,120})?\.docx?/gi) || [])];
-    const zipNames = pdfNames.length || wordNames.length
-      ? []
-      : [...new Set(raw.match(/[A-Za-z0-9][A-Za-z0-9._-]{1,140}-sup-\d{1,4}(?:-[A-Za-z0-9._-]{1,120})?\.zip/gi) || [])];
-    let origin = "https://onlinelibrary.wiley.com";
-    try {
-      origin = new URL(baseURL).origin;
-    } catch (_) {}
-    for (const filename of [...pdfNames, ...wordNames, ...zipNames]) {
-      collector.add(`${origin}/action/downloadSupplement?doi=${encodeURIComponent(doi)}&file=${encodeURIComponent(filename)}`, {
-        filename,
-        context: `Wiley Supporting Information ${filename}`,
-        force: true,
-        referrer: baseURL,
-        source: "wiley-constructed",
-      });
-    }
-  }
-
-  function addElsevierConstructedLinks(html, item, baseURL, collector, parsedDoc = null) {
-    const safeHTML = stripLargeDataURIs(html);
-    const pii = getPII(item, `${baseURL} ${safeHTML.slice(0, 25000)}`);
-    if (!pii || (!safeHTML && !parsedDoc)) return;
-    const rawText = parsedDoc?.body?.textContent || safeHTML.replace(/<[^>]{1,2000}>/g, " ");
-    const text = normalizeEscapes(rawText).replace(/\s+/g, " ");
-    const regexes = [
-      [/Download(?:\s+Acrobat)?\s+PDF(?:\s+file)?.{0,400}?Multimedia\s+component\s*(\d+)/gi, "pdf"],
-      [/Multimedia\s+component\s*(\d+).{0,400}?Download(?:\s+Acrobat)?\s+PDF/gi, "pdf"],
-      [/Supplementary\s+data\s*(\d+).{0,250}?PDF/gi, "pdf"],
-      [/Download(?:\s+Word)?\s+document.{0,400}?Multimedia\s+component\s*(\d+)/gi, "docx"],
-      [/Multimedia\s+component\s*(\d+).{0,400}?Download(?:\s+Word)?\s+document/gi, "docx"],
-    ];
-    for (const [re, ext] of regexes) {
-      let m;
-      while ((m = re.exec(text))) {
-        const filename = `1-s2.0-${pii}-mmc${m[1]}.${ext}`;
-        collector.add(`https://ars.els-cdn.com/content/image/${filename}`, {
-          filename,
-          context: `Elsevier Multimedia component ${m[1]} ${ext.toUpperCase()}`,
-          force: true,
-          referrer: baseURL,
-          source: "elsevier-inferred",
-        });
-      }
-    }
-  }
-
-  function extractFigshareID(url) {
-    try {
-      const u = new URL(url);
-      const parts = u.pathname.split("/").filter(Boolean);
-      const idx = parts.findIndex((p) => /^(?:articles|collections)$/i.test(p));
-      if (idx < 0) return null;
-      const nums = parts.slice(idx + 1).filter((p) => /^\d+$/.test(p));
-      if (!nums.length) return null;
-      const id = nums.length > 1 ? nums[nums.length - 2] : nums[0];
-      return { type: parts[idx].toLowerCase(), id };
-    } catch (_) {
-      return null;
-    }
-  }
-
-  function parentDOI(value) {
-    return String(value || "").trim().replace(/^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)/i, "").toLowerCase();
-  }
-
-  // Figshare's own doi identifies the dataset. Only resource_doi identifies the paper.
-  function conflictingParent(record, doi) {
-    const resource = parentDOI(record?.resource_doi);
-    return doi && resource && resource !== parentDOI(doi);
-  }
-
-  async function addFigshareArticleFiles(articleID, collector, referrer, limiter, doi) {
-    if (!articleID || limiter.count >= CONFIG.maxFigshareArticles) return;
-    limiter.count++;
-    try {
-      const meta = await httpJSON(`https://api.figshare.com/v2/articles/${articleID}`, referrer);
-      if (conflictingParent(meta, doi)) return;
-      const files = Array.isArray(meta?.files) ? meta.files : [];
-      const pdfFiles = files.filter((f) => f?.download_url && /\.pdf$/i.test(f.name || ""));
-      const wordFiles = pdfFiles.length ? [] : files.filter((f) => f?.download_url && /\.(?:docx?|rtf)$/i.test(f.name || ""));
-      const zipFiles = pdfFiles.length || wordFiles.length ? [] : files.filter((f) => f?.download_url && /\.zip$/i.test(f.name || ""));
-      for (const file of [...pdfFiles, ...wordFiles, ...zipFiles]) {
-        collector.add(file.download_url, {
-          filename: file.name || "Supporting_Information.pdf",
-          title: file.name || meta?.title || "Supporting Information",
-          context: `Figshare SI PDF ${file.name || ""}`,
-          force: true,
-          referrer,
-          source: "figshare-api",
-        });
-      }
-    } catch (e) {
-      log(`Figshare article ${articleID} failed: ${e}`);
-    }
-  }
-
-  async function expandFigshareURL(url, collector, limiter, doi) {
-    const parsed = extractFigshareID(url);
-    if (!parsed) return;
-    if (parsed.type === "articles") {
-      await addFigshareArticleFiles(parsed.id, collector, url, limiter, doi);
-      return;
-    }
-    try {
-      const list = await httpJSON(`https://api.figshare.com/v2/collections/${parsed.id}/articles?page_size=100`, url);
-      for (const art of Array.isArray(list) ? list.slice(0, CONFIG.maxFigshareArticles) : []) {
-        if (!conflictingParent(art, doi)) await addFigshareArticleFiles(art.id, collector, url, limiter, doi);
-      }
-    } catch (e) {
-      log(`Figshare collection ${parsed.id} failed: ${e}`);
-    }
-  }
-
-  function similarEnough(a, b) {
-    // Title-only fallback must preserve order, short formulas, numbers and Greek letters.
-    const norm = (value) => String(value || "")
-      .normalize("NFKC")
-      .trim()
-      .toLowerCase()
-      .replace(/<\/?(?:sub|sup|i|b)>/g, "")
-      .replace(/^(?:supporting|supplementary|supplemental)\s+(?:information|materials?)\s*(?:for\b|to\b|[:–—-])\s*/i, "")
-      .replace(/[\s,.:;‐‑–—-]+/gu, " ")
-      .trim();
-    const left = norm(a);
-    return !!left && left === norm(b);
-  }
-
-  async function figshareSearchByDOIOrTitle(doi, title, collector, limiter) {
-    if (!doi && !title) return;
-    const queries = [doi, title].filter(Boolean);
-    const fallback = new Map();
-    const exact = new Set();
-    const rejected = new Set();
-    async function expand(type, record) {
-      if (type === "articles") {
-        await addFigshareArticleFiles(record.id, collector, record.url_public_api || "https://acs.figshare.com/", limiter, doi);
-      } else {
-        await expandFigshareURL("https://acs.figshare.com/collections/x/" + record.id, collector, limiter, doi);
-      }
-    }
-    const endpoints = [
-      ["articles", "https://api.figshare.com/v2/articles/search"],
-      ["collections", "https://api.figshare.com/v2/collections/search"],
-    ];
-    for (const term of queries) {
-      for (const [type, endpoint] of endpoints) {
-        let results = [];
-        try {
-          results = await httpJSON(endpoint, "https://acs.figshare.com/", "POST", {
-            search_for: term,
-            page_size: 15,
-            order: "published_date",
-            order_direction: "desc",
-          });
-        } catch (_) {
-          continue;
-        }
-        for (const r of Array.isArray(results) ? results : []) {
-          if (!r?.id) continue;
-          const key = type + "/" + r.id;
-          if (conflictingParent(r, doi)) {
-            rejected.add(key);
-            fallback.delete(key);
-            continue;
-          }
-          if (rejected.has(key)) continue;
-          if (doi && parentDOI(r.resource_doi)) {
-            if (!exact.has(key)) await expand(type, r);
-            exact.add(key);
-            continue;
-          }
-          const isSupplement = SI_TEXT_RE.test(r.title || "") ||
-            [r.url, r.url_public_html].some(url => /^https?:\/\/acs\.figshare\.com\//i.test(url || ""));
-          if (isSupplement && title && similarEnough(r.resource_title || r.title, title)) {
-            fallback.set(key, [type, r]);
-          }
-        }
-      }
-      if (collector.candidates.some((c) => c.source === "figshare-api")) return;
-    }
-    // Never mix a weaker title guess with a known DOI match, even if its files failed.
-    if (!exact.size) {
-      for (const [type, record] of fallback.values()) await expand(type, record);
-    }
-  }
-
-  async function addEuropePMCSupplements(doi, collector) {
-    if (!doi) return;
-    let pmcid = "";
-    try {
-      const q = encodeURIComponent(`DOI:${doi}`);
-      const search = await httpJSON(`https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${q}&format=json&pageSize=5`);
-      const list = search?.resultList?.result || [];
-      const exact = list.find((r) => String(r.doi || "").toLowerCase() === doi.toLowerCase() && r.pmcid);
-      pmcid = exact?.pmcid || "";
-    } catch (_) {
-      return;
-    }
-    if (!pmcid) return;
-
-    let foundPDF = 0;
-    try {
-      const xmlRes = await httpText(`https://www.ebi.ac.uk/europepmc/webservices/rest/${pmcid}/fullTextXML`);
-      const xml = normalizeEscapes(xmlRes.text);
-      const blocks = [
-        ...(xml.match(/<supplementary-material\b[\s\S]*?<\/supplementary-material>/gi) || []),
-        ...(xml.match(/<sec\b[^>]*sec-type=["']supplementary-material["'][^>]*>[\s\S]*?<\/sec>/gi) || []),
-      ];
-      for (const blk of blocks) {
-        const re = /(?:xlink:href|href)=["']([^"']+)["']/gi;
-        let m;
-        while ((m = re.exec(blk))) {
-          const href = normalizeEscapes(m[1]);
-          const fn = href.split(/[?#]/)[0].split("/").pop() || "";
-          if (!/\.pdf$/i.test(fn)) continue;
-          const url = /^https?:\/\//i.test(href)
-            ? href
-            : `https://pmc.ncbi.nlm.nih.gov/articles/${pmcid}/bin/${href.replace(/^\/+/, "")}`;
-          collector.add(url, {
-            filename: fn,
-            title: `Europe PMC SI ${fn}`,
-            context: `Supplementary PDF ${fn}`,
-            force: true,
-            referrer: `https://pmc.ncbi.nlm.nih.gov/articles/${pmcid}/`,
-            source: "europepmc-xml",
-          });
-          foundPDF++;
-        }
-      }
-    } catch (_) {}
-
-    if (!foundPDF) {
-      collector.add(`https://www.ebi.ac.uk/europepmc/webservices/rest/${pmcid}/supplementaryFiles`, {
-        filename: `${pmcid}_supplementary_files.zip`,
-        title: `${pmcid} supplementary files`,
-        context: "Europe PMC supplementary files ZIP",
-        force: true,
-        referrer: `https://europepmc.org/article/PMC/${pmcid}`,
-        source: "europepmc-zip",
-      });
-    }
-  }
-
-  function prepareCandidates(rawCandidates) {
-    const directDocs = [];
-    const archives = [];
-    const seen = new Set();
-    const pdfStems = new Set();
-
-    const sorted = [...rawCandidates].sort((a, b) => (b.priority || 0) - (a.priority || 0));
-    for (const c of sorted) {
-      if (c.ext === "pdf") {
-        const stem = (c.filename || "").replace(/\.pdf$/i, "").toLowerCase();
-        if (stem) pdfStems.add(stem);
-      }
-    }
-
-    for (const c of sorted) {
-      if (c.landing && !c.ext && !/ndownloader\.figshare\.com\/files\//i.test(c.url)) continue;
-      // Do not treat extensionless non-download endpoints (e.g. article pages) as direct PDF candidates unless URL explicitly looks like a file/supplement download endpoint
-      if (
-        !c.ext &&
-        !/(?:downloadSupplement|suppl_file|suppdata|ndownloader\.figshare\.com|\/esm\/|-mmc\d+)/i.test(c.url)
-      ) {
-        continue;
-      }
-      if (WORD_EXT_SET.has(c.ext)) {
-        const stem = (c.filename || "").replace(/\.(?:docx?|rtf)$/i, "").toLowerCase();
-        // If publisher already offers the exact same file as .pdf, skip the redundant Word copy
-        if (stem && pdfStems.has(stem)) continue;
-      }
-
-      const key = `${c.url.replace(/#.*$/, "")}|${(c.filename || "").toLowerCase()}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      if (c.isArchive || /\.zip$/i.test(c.filename || "")) {
-        archives.push(c);
-      } else {
-        directDocs.push(c);
-      }
-    }
-    return {
-      pdfCandidates: directDocs.slice(0, CONFIG.maxPDFsPerItem),
-      zipCandidates: archives.slice(0, 3),
-    };
   }
 
   const SI_FILENAME_RE =
@@ -1231,8 +362,8 @@
     );
   }
 
-  async function writeUniqueFileInDirectory(directory, requestedFilename, bytes, { forcePDFExt = false } = {}) {
-    const safeName = forcePDFExt ? ensurePDFExtension(requestedFilename) : sanitizeLocalFilename(requestedFilename);
+  async function writeUniqueFileInDirectory(directory, requestedFilename, bytes) {
+    const safeName = sanitizeLocalFilename(requestedFilename);
     const ext = extensionFromName(safeName);
     const suffix = ext ? `.${ext}` : "";
     const stem = suffix ? safeName.slice(0, -suffix.length) : safeName;
@@ -1277,75 +408,63 @@
       return { skipped: true, filename: desiredName };
     }
 
-    // Mode A: Same physical folder as main PDF (only when main PDF is a linked file in user library)
-    const lib = Zotero.Libraries.get(parentItem.libraryID);
-    const canLinkFiles = lib ? lib.libraryType === "user" : true;
-    if (destination?.directory && canLinkFiles) {
-      const out = await writeUniqueFileInDirectory(destination.directory, desiredName, bytes, { forcePDFExt: true });
-      try {
-        await Zotero.File.setNormalFilePermissions(out.path);
-      } catch (_) {}
+    return storeSupplement({
+      parentItem, bytes, filename: desiredName, contentType: "application/pdf", sourceURL, existing, destination, hash,
+    });
+  }
 
-      let att;
+  async function setAttachmentSource(att, url) {
+    if (!url || !att) return;
+    try {
+      att.setField("url", url);
+      att.setField("accessDate", "CURRENT_TIMESTAMP");
+      await att.saveTx();
+    } catch (_) {}
+  }
+
+  async function storeSupplement({ parentItem, bytes, filename, contentType, sourceURL, existing, destination, hash }) {
+    const lib = Zotero.Libraries.get(parentItem.libraryID);
+    const linked = !!destination?.directory && (!lib || lib.libraryType === "user");
+    let att, path;
+    if (linked) {
+      const out = await writeUniqueFileInDirectory(destination.directory, filename, bytes);
+      path = out.path;
+      filename = out.filename;
+      try {
+        await Zotero.File.setNormalFilePermissions(path);
+      } catch (_) {}
       try {
         att = await Zotero.Attachments.linkFromFile({
-          file: out.path,
-          parentItemID: parentItem.id,
-          contentType: "application/pdf",
-          title: `Supporting Information — ${out.filename}`,
+          file: path, parentItemID: parentItem.id, contentType, title: "Supporting Information — " + filename,
         });
       } catch (err) {
-        await IOUtils.remove(out.path, { ignoreAbsent: true }).catch(() => {});
-        await cleanAppleDouble(out.path);
+        await IOUtils.remove(path, { ignoreAbsent: true }).catch(() => {});
+        await cleanAppleDouble(path);
         throw err;
       }
-
-      if (sourceURL && att) {
-        try {
-          att.setField("url", sourceURL);
-          att.setField("accessDate", "CURRENT_TIMESTAMP");
-          await att.saveTx();
-        } catch (_) {}
+    } else {
+      const tmpDir = await IOUtils.createUniqueDirectory(Zotero.getTempDirectory().path, "si-");
+      try {
+        const file = PathUtils.join(tmpDir, filename);
+        await IOUtils.write(file, bytes, { mode: "create" });
+        att = await Zotero.Attachments.importFromFile({
+          file, libraryID: parentItem.libraryID, parentItemID: parentItem.id,
+          contentType, title: "Supporting Information — " + filename,
+        });
+      } finally {
+        await IOUtils.remove(tmpDir, { recursive: true, ignoreAbsent: true }).catch(() => {});
       }
-      await cleanAppleDouble(out.path);
-
-      if (cleanURLKey) existing.urls.add(cleanURLKey);
-      existing.filenames.add(out.filename.toLowerCase());
-      existing.siFilenames?.add(out.filename.toLowerCase());
-      if (hash) existing.hashes.add(hash);
-      return { success: true, filename: out.filename, path: out.path, linked: true, attachmentID: att?.id };
+      try { path = await att?.getFilePathAsync?.(); } catch (_) {}
     }
 
-    // Mode B: Default / fallback — import as Zotero-managed stored attachment
-    const tmpDir = await IOUtils.createUniqueDirectory(Zotero.getTempDirectory().path, "si-pdf-");
-    const safeName = ensurePDFExtension(desiredName);
-    const tmpPath = PathUtils.join(tmpDir, safeName);
-    try {
-      await IOUtils.write(tmpPath, bytes, { mode: "create" });
-      const att = await Zotero.Attachments.importFromFile({
-        file: tmpPath,
-        libraryID: parentItem.libraryID,
-        parentItemID: parentItem.id,
-        contentType: "application/pdf",
-        title: `Supporting Information — ${safeName}`,
-      });
-      if (sourceURL && att) {
-        try {
-          att.setField("url", sourceURL);
-          att.setField("accessDate", "CURRENT_TIMESTAMP");
-          await att.saveTx();
-        } catch (_) {}
-      }
-      const storedPath = await att?.getFilePathAsync?.();
-      if (storedPath) await cleanAppleDouble(storedPath);
-      if (cleanURLKey) existing.urls.add(cleanURLKey);
-      existing.filenames.add(safeName.toLowerCase());
-      existing.siFilenames?.add(safeName.toLowerCase());
-      if (hash) existing.hashes.add(hash);
-      return { success: true, filename: safeName, path: storedPath || "", linked: false, attachmentID: att?.id };
-    } finally {
-      await IOUtils.remove(tmpDir, { recursive: true, ignoreAbsent: true }).catch(() => {});
-    }
+    await setAttachmentSource(att, sourceURL);
+    if (path) await cleanAppleDouble(path);
+    const key = normalizeEscapes(sourceURL || "").replace(/#.*$/, "");
+    if (key) existing.urls.add(key);
+    if (hash) existing.hashes.add(hash);
+    existing.filenames.add(filename.toLowerCase());
+    existing.siFilenames?.add(filename.toLowerCase());
+    return { success: true, filename, path: path || "", linked, attachmentID: att?.id };
   }
 
   async function saveWordFallbackOrPDF(parentItem, bytes, rawFilename, sourceURL, existing, destination) {
@@ -1361,7 +480,6 @@
         return res;
       }
       // Fallback if LibreOffice is unavailable: attach the Word file directly so user never loses SI
-      const cleanURLKey = normalizeEscapes(sourceURL || "").replace(/#.*$/, "");
       const ext = WORD_EXT_SET.has(extensionFromName(rawFilename)) ? extensionFromName(rawFilename) : "docx";
       const safeWordName = sanitizeLocalFilename(
         /\.(?:docx?|rtf)$/i.test(rawFilename || "") ? rawFilename : `${rawFilename || "Supporting_Information"}.${ext}`
@@ -1377,72 +495,9 @@
         return { skipped: true, filename: safeWordName };
       }
 
-      const lib = Zotero.Libraries.get(parentItem.libraryID);
-      const canLinkFiles = lib ? lib.libraryType === "user" : true;
-      if (destination?.directory && canLinkFiles) {
-        const out = await writeUniqueFileInDirectory(destination.directory, safeWordName, bytes);
-        try {
-          await Zotero.File.setNormalFilePermissions(out.path);
-        } catch (_) {}
-
-        let att;
-        try {
-          att = await Zotero.Attachments.linkFromFile({
-            file: out.path,
-            parentItemID: parentItem.id,
-            contentType: mime,
-            title: `Supporting Information — ${out.filename}`,
-          });
-        } catch (err) {
-          await IOUtils.remove(out.path, { ignoreAbsent: true }).catch(() => {});
-          await cleanAppleDouble(out.path);
-          throw err;
-        }
-
-        if (sourceURL && att) {
-          try {
-            att.setField("url", sourceURL);
-            att.setField("accessDate", "CURRENT_TIMESTAMP");
-            await att.saveTx();
-          } catch (_) {}
-        }
-        await cleanAppleDouble(out.path);
-        if (cleanURLKey) existing.urls.add(cleanURLKey);
-        if (hash) existing.hashes.add(hash);
-        existing.filenames.add(out.filename.toLowerCase());
-        existing.siFilenames?.add(out.filename.toLowerCase());
-        return { success: true, filename: out.filename, path: out.path, linked: true, attachmentID: att?.id };
-      }
-
-      // Mode B: Import Word SI as Zotero-managed stored attachment (preserving original Word extension)
-      const tmpDir = await IOUtils.createUniqueDirectory(Zotero.getTempDirectory().path, "si-word-");
-      const tmpPath = PathUtils.join(tmpDir, safeWordName);
-      try {
-        await IOUtils.write(tmpPath, bytes, { mode: "create" });
-        const att = await Zotero.Attachments.importFromFile({
-          file: tmpPath,
-          libraryID: parentItem.libraryID,
-          parentItemID: parentItem.id,
-          contentType: mime,
-          title: `Supporting Information — ${safeWordName}`,
-        });
-        if (sourceURL && att) {
-          try {
-            att.setField("url", sourceURL);
-            att.setField("accessDate", "CURRENT_TIMESTAMP");
-            await att.saveTx();
-          } catch (_) {}
-        }
-        const storedPath = await att?.getFilePathAsync?.();
-        if (storedPath) await cleanAppleDouble(storedPath);
-        if (cleanURLKey) existing.urls.add(cleanURLKey);
-        if (hash) existing.hashes.add(hash);
-        existing.filenames.add(safeWordName.toLowerCase());
-        existing.siFilenames?.add(safeWordName.toLowerCase());
-        return { success: true, filename: safeWordName, path: storedPath || "", linked: false, attachmentID: att?.id };
-      } finally {
-        await IOUtils.remove(tmpDir, { recursive: true, ignoreAbsent: true }).catch(() => {});
-      }
+      return storeSupplement({
+        parentItem, bytes, filename: safeWordName, contentType: mime, sourceURL, existing, destination, hash,
+      });
     }
     return { success: false, notPDF: true };
   }
@@ -1505,7 +560,7 @@
     return { downloaded, skipped, names };
   }
 
-  async function tryDownloadCandidateDirect(parentItem, candidate, existing, destination) {
+  async function tryDownloadCandidateDirect(parentItem, candidate, existing, destination, browser) {
     const clean = normalizeEscapes(candidate.url).replace(/#.*$/, "");
     const rawCandName = candidate.filename || filenameFromURL(candidate.url, "SI.pdf");
     const tentativePDFName = ensurePDFExtension(rawCandName.replace(/\.(?:docx?|rtf)$/i, ".pdf"));
@@ -1516,82 +571,18 @@
       return { skipped: true, filename: tentativePDFName };
     }
 
-    let bin;
-    try {
-      bin = await httpBinary(candidate.url, candidate.referrer || parentItem.getField("url") || "");
-    } catch (err) {
-      const status = err?.status || err?.responseStatus || 0;
-      const authBlocked = status === 401 || status === 403 || status === 407 || status === 429 || status === 503;
-      return {
-        success: false,
-        authBlocked,
-        networkError: status === 0,
-        status,
-        error: String(err?.message || err),
-      };
-    }
-
-    if (bin.status === 404 || bin.status === 410) {
-      return { success: false, authBlocked: false, status: bin.status };
-    }
-
-    const dispName = parseFilenameFromDisposition(bin.contentDisposition);
-    const finalName = dispName || filenameFromURL(bin.finalURL, rawCandName);
-    const finalExt = extensionFromName(finalName);
-
-    // Note: .docx IS a ZIP container (PK\x03\x04)! Distinguish .docx from .zip archive by extension & MIME!
-    const isWordFile =
-      WORD_EXT_SET.has(finalExt) ||
-      WORD_EXT_SET.has(candidate.ext) ||
-      bin.contentType.includes("word") ||
-      bin.contentType.includes("officedocument.wordprocessingml") ||
-      bin.contentType === "application/rtf";
-
-    try {
-      if (hasPDFMagic(bin.bytes)) {
-        return await saveBytesAndAttachPDF(parentItem, bin.bytes, finalName, candidate.url, existing, destination);
-      }
-
-      if (isWordFile && hasWordOrRTFMagic(bin.bytes)) {
-        return await saveWordFallbackOrPDF(parentItem, bin.bytes, finalName, candidate.url, existing, destination);
-      }
-
-      if ((candidate.isArchive || finalExt === "zip" || bin.contentType === "application/zip") && !isWordFile) {
-        if (bin.bytes.length > 4 && bin.bytes[0] === 0x50 && bin.bytes[1] === 0x4b) {
-          return await extractPDFsFromZipBytes(parentItem, bin.bytes, candidate.url, existing, destination);
-        }
-      }
-    } catch (err) {
-      Zotero.logError(err);
-      return {
-        success: false,
-        authBlocked: false,
-        saveError: true,
-        error: String(err?.message || err),
-      };
-    }
-
-    // Received HTML or non-document response (e.g. Cloudflare / institutional login redirect!)
-    const previewText = new TextDecoder("utf-8", { fatal: false }).decode(bin.bytes.slice(0, 16384));
-    const challenged =
-      bin.status === 401 ||
-      bin.status === 403 ||
-      bin.status === 407 ||
-      bin.status === 429 ||
-      bin.status === 503 ||
-      (bin.status === 200 && bin.contentType.includes("html")) ||
-      isChallengeText("", previewText) ||
-      LOGIN_GATE_RE.test(previewText);
-    return {
-      success: false,
-      authBlocked: challenged,
-      status: bin.status,
-      finalURL: bin.finalURL || candidate.url,
-    };
+    return engine.download(candidate, {
+      browser, supplement: true, referrer: candidate.referrer || parentItem.getField("url"),
+      save({ type, bytes, name }) {
+        if (type === "zip") return extractPDFsFromZipBytes(parentItem, bytes, candidate.url, existing, destination);
+        if (type === "word") return saveWordFallbackOrPDF(parentItem, bytes, name, candidate.url, existing, destination);
+        return saveBytesAndAttachPDF(parentItem, bytes, name, candidate.url, existing, destination);
+      },
+    });
   }
 
   async function openInteractiveAuthDialog(parentItem, context) {
-    if (shuttingDown || !Zotero.SIDownloader) {
+    if (engine.stopped || !Zotero.SIDownloader) {
       return { downloaded: 0, names: [], directory: "" };
     }
     const win = Zotero.getMainWindow();
@@ -1678,45 +669,9 @@
         },
 
         async fetchCandidateViaAuthBrowser(browser, candidate, pageURL) {
+          const request = { ...candidate, referrer: pageURL || candidate.referrer };
           const freshDest = (await locateMainAttachmentDirectory(parentItem)) || destination;
-          // 1a) Try in-process browser XMLHttpRequest if remote="false"
-          try {
-            if (browser?.contentWindow) {
-              const xhrRes = await new Promise((resolve) => {
-                const xhr = new XMLHttpRequest();
-                xhr.open("GET", candidate.url, true);
-                xhr.withCredentials = true;
-                xhr.responseType = "arraybuffer";
-                xhr.timeout = 15000;
-                xhr.setRequestHeader("Accept", "application/pdf,application/octet-stream,*/*;q=0.8");
-                xhr.onload = () => {
-                  resolve({
-                    ok: xhr.status >= 200 && xhr.status < 300,
-                    status: xhr.status,
-                    finalUrl: xhr.responseURL || candidate.url,
-                    contentDisposition: xhr.getResponseHeader("Content-Disposition") || "",
-                    bytes: xhr.response ? new Uint8Array(xhr.response) : new Uint8Array(0),
-                  });
-                };
-                xhr.onerror = () => resolve({ ok: false });
-                xhr.ontimeout = () => resolve({ ok: false });
-                xhr.send();
-              });
-              if (xhrRes?.bytes && (hasPDFMagic(xhrRes.bytes) || (WORD_EXT_SET.has(candidate.ext) && hasWordOrRTFMagic(xhrRes.bytes)))) {
-                const fn = parseFilenameFromDisposition(xhrRes.contentDisposition) || filenameFromURL(xhrRes.finalUrl || candidate.url, candidate.filename);
-                return await saveWordFallbackOrPDF(parentItem, xhrRes.bytes, fn, candidate.url, existing, freshDest);
-              }
-            }
-          } catch (_) {}
-
-          // 2) Download via Zotero.HTTP using shared Services.cookies jar + Plain Firefox UA
-          const directRes = await tryDownloadCandidateDirect(
-            parentItem,
-            { ...candidate, referrer: pageURL || candidate.referrer },
-            existing,
-            freshDest
-          );
-          return directRes;
+          return tryDownloadCandidateDirect(parentItem, request, existing, freshDest, browser);
         },
 
         tryQueuedCandidatesAfterAuth(browser, snap) {
@@ -1749,27 +704,9 @@
           const baseURL = snap?.url || context.initialURL || "";
           const collector = createCollector(baseURL);
           const doc = snap?.html ? parseHTML(snap.html) : null;
-          scanDocumentAndLinks(doc, snap?.html || "", baseURL, collector, snap?.domLinks || []);
-          if (context.publisher === "Wiley") {
-            addWileyConstructedLinks(snap?.html || "", baseURL, context.doi, collector);
-          } else if (context.publisher === "Elsevier") {
-            addElsevierConstructedLinks(snap?.html || "", parentItem, baseURL, collector, doc);
-          }
+          scanArticle(doc, snap?.html || "", baseURL, collector, parentItem, context.publisher, context.doi, snap?.domLinks);
 
-          // Expand any landing subpages (e.g. Figshare or /doi/suppl/) using updated cookies
-          const limiter = { count: 0 };
-          for (const land of collector.candidates.filter((c) => c.landing).slice(0, CONFIG.maxLandingPages)) {
-            if (/figshare\.com\/(?:articles|collections)/i.test(land.url)) {
-              await expandFigshareURL(land.url, collector, limiter, context.doi);
-            } else {
-              try {
-                const sub = await httpText(land.url, baseURL);
-                if (sub.text && !isChallengeText("", sub.text)) {
-                  scanDocumentAndLinks(parseHTML(sub.text), sub.text, sub.finalURL || land.url, collector, []);
-                }
-              } catch (_) {}
-            }
-          }
+          await expandLandingPages(collector, context.doi, { count: 0 }, baseURL);
 
           for (const prev of this.blockedDirectCandidates || []) {
             collector.add(prev.url, {
@@ -1974,6 +911,31 @@
     return { downloaded, skipped, names };
   }
 
+  async function expandLandingPages(collector, doi, limiter, referrer) {
+    let blocked = null;
+    const pages = collector.candidates.filter(c => c.landing).slice(0, CONFIG.maxLandingPages);
+    for (const page of pages) {
+      if (engine.stopped) break;
+      if (/figshare\.com\/(?:articles|collections)/i.test(page.url)) {
+        await expandFigshareURL(page.url, collector, limiter, doi);
+        continue;
+      }
+      try {
+        const { text, status, finalURL } = await httpText(page.url, referrer || page.referrer);
+        const doc = text ? parseHTML(text) : null;
+        if (isAuthStatus(status) || isChallengeText(doc?.title || "", text)) {
+          blocked = { url: finalURL || page.url, status };
+        } else if (text) {
+          scanDocumentAndLinks(doc, text, finalURL || page.url, collector);
+        }
+      } catch (err) {
+        const status = err?.status || err?.responseStatus;
+        if (isAuthStatus(status)) blocked = { url: page.url, status };
+      }
+    }
+    return blocked;
+  }
+
   async function scanLocalHTMLSnapshots(parentItem, publisher, doi, fallbackURL, collector) {
     try {
       const ids = parentItem.getAttachments?.() || [];
@@ -1990,9 +952,7 @@
         if (!html || isChallengeText("", html.slice(0, 30000))) continue;
         const base = cleanURL(att.getField("url") || fallbackURL) || fallbackURL;
         const doc = parseHTML(html);
-        scanDocumentAndLinks(doc, html, base, collector, []);
-        if (publisher === "Wiley") addWileyConstructedLinks(html, base, doi, collector);
-        if (publisher === "Elsevier") addElsevierConstructedLinks(html, parentItem, base, collector, doc);
+        scanArticle(doc, html, base, collector, parentItem, publisher, doi);
       }
     } catch (e) {
       log(`Local snapshot scan warning: ${e}`);
@@ -2037,7 +997,7 @@
           const resp = await httpText(u, originalURL || "");
           const doc = resp.text ? parseHTML(resp.text) : null;
           const docTitle = doc?.title || "";
-          if (resp.status === 401 || resp.status === 403 || resp.status === 407 || resp.status === 429 || resp.status === 503 || isChallengeText(docTitle, resp.text)) {
+          if (isAuthStatus(resp.status) || isChallengeText(docTitle, resp.text)) {
             authTriggered = true;
             authTriggerURL = resp.finalURL || u;
             authReason = `检测到 ${publisher} 人机验证 / 访问认证（HTTP ${resp.status || "Challenge"}），请在下方完成验证后提取或直接点击 SI PDF。`;
@@ -2049,13 +1009,11 @@
           }
           fetchedAnyCleanPage = true;
           const base = resp.finalURL || u;
-          scanDocumentAndLinks(doc, resp.text, base, collector, []);
-          if (publisher === "Wiley") addWileyConstructedLinks(resp.text, base, doi, collector);
-          if (publisher === "Elsevier") addElsevierConstructedLinks(resp.text, parentItem, base, collector, doc);
+          scanArticle(doc, resp.text, base, collector, parentItem, publisher, doi);
           if (collector.candidates.some((c) => !c.landing)) break;
         } catch (err) {
           const st = err?.status || err?.responseStatus || 0;
-          if (st === 401 || st === 403 || st === 407 || st === 429 || st === 503) {
+          if (isAuthStatus(st)) {
             authTriggered = true;
             authTriggerURL = u;
             authReason = `访问 ${publisher} 页面触发认证拦截（HTTP ${st}），请在下方完成人工验证。`;
@@ -2065,29 +1023,11 @@
       }
     }
 
-    // Expand landing pages (e.g. Figshare / supplemental subpages)
-    for (const land of collector.candidates.filter((c) => c.landing).slice(0, CONFIG.maxLandingPages)) {
-      if (/figshare\.com\/(?:articles|collections)/i.test(land.url)) {
-        await expandFigshareURL(land.url, collector, figshareLimiter, doi);
-      } else {
-        try {
-          const sub = await httpText(land.url, land.referrer || "");
-          if (sub.status === 401 || sub.status === 403 || sub.status === 429 || sub.status === 503 || isChallengeText(parseHTML(sub.text)?.title || "", sub.text)) {
-            authTriggered = true;
-            authTriggerURL = sub.finalURL || land.url;
-            authReason = `访问 SI 列表页触发验证（${publisher}，HTTP ${sub.status || "Challenge"}），请在下方完成人工验证。`;
-            continue;
-          }
-          scanDocumentAndLinks(parseHTML(sub.text), sub.text, sub.finalURL || land.url, collector, []);
-        } catch (err) {
-          const st = err?.status || 0;
-          if (st === 401 || st === 403 || st === 429 || st === 503) {
-            authTriggered = true;
-            authTriggerURL = land.url;
-            authReason = `访问 SI 页面触发验证（HTTP ${st}），请在下方完成人工验证。`;
-          }
-        }
-      }
+    const blockedPage = await expandLandingPages(collector, doi, figshareLimiter);
+    if (blockedPage) {
+      authTriggered = true;
+      authTriggerURL = blockedPage.url;
+      authReason = `访问 SI 列表页触发验证（${publisher}，HTTP ${blockedPage.status || "Challenge"}），请在下方完成人工验证。`;
     }
 
     // Europe PMC open mirror fallback before troubling the user with manual auth!
@@ -2369,14 +1309,9 @@
       if (fileBaseName) importOpts.fileBaseName = fileBaseName;
 
       const att = await Zotero.Attachments.importFromFile(importOpts);
-      if (sourceURL && att) {
-        try {
-          att.setField("url", sourceURL);
-          att.setField("accessDate", "CURRENT_TIMESTAMP");
-          await att.saveTx();
-        } catch (_) {}
-      }
-      const storedPath = await att?.getFilePathAsync?.();
+      await setAttachmentSource(att, sourceURL);
+      let storedPath;
+      try { storedPath = await att?.getFilePathAsync?.(); } catch (_) {}
       if (storedPath) await cleanAppleDouble(storedPath);
       const finalFilename = att?.attachmentFilename || (fileBaseName ? `${fileBaseName}.pdf` : safePdfName);
       if (existing) {
@@ -2395,401 +1330,19 @@
     }
   }
 
-  function extractArxivID(doi, url) {
-    const s = `${doi || ""} ${url || ""}`;
-    const m1 = s.match(/10\.48550\/arxiv\.([0-9]{4}\.[0-9]{4,5}(?:v\d+)?)/i);
-    if (m1?.[1]) return m1[1];
-    const m2 = s.match(/arxiv\.org\/(?:abs|pdf)\/([0-9]{4}\.[0-9]{4,5}(?:v\d+)?)/i);
-    if (m2?.[1]) return m2[1];
-    return "";
-  }
-
-  function isOpenRepoURL(rawURL) {
-    try {
-      const host = new URL(rawURL).hostname.toLowerCase();
-      return OPEN_REPO_HOST_RE.test(host);
-    } catch (_) {
-      return false;
-    }
-  }
-
-  function getUnpaywallEmail() {
-    try {
-      const email = String(Zotero.Prefs.get(UNPAYWALL_EMAIL_PREF, true) || "").trim();
-      if (email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && !/@example\.(?:org|com|net)$/i.test(email)) {
-        return email;
-      }
-    } catch (_) {}
-    return "";
-  }
-
-  async function httpJSONQuiet(url, timeoutMs = 8000) {
-    try {
-      const resp = await trackedHTTPRequest("GET", url, {
-        timeout: timeoutMs,
-        responseType: "text",
-        followRedirects: true,
-        successCodes: false,
-        errorDelayMax: 0,
-        headers: {
-          Accept: "application/json",
-          "User-Agent": "zotero-si-downloader/2.0 (https://github.com/crtwmv2f9v-spec/zotero-si-downloader)",
-        },
-      });
-      if ((resp?.status || 0) >= 200 && (resp?.status || 0) < 300) {
-        return JSON.parse(resp.responseText || "null");
-      }
-    } catch (_) {}
-    return null;
-  }
-
-  async function collectFulltextCandidates(parentItem, publisher, doi, originalURL, wileyToken = "") {
-    const list = [];
-    const seen = new Set();
-    const add = (rawURL, opts = {}) => {
-      const u = cleanURL(rawURL, opts.baseURL || originalURL);
-      if (!u) return;
-      const noHash = u.replace(/#.*$/, "");
-      if (SI_URL_RE.test(noHash) || NON_DOC_EXT_RE.test(noHash)) return;
-      const key = `${noHash}|${opts.source || ""}`;
-      if (seen.has(noHash) && !opts.headers) return;
-      if (seen.has(key)) return;
-      seen.add(noHash);
-      seen.add(key);
-      list.push({
-        url: noHash,
-        priority: opts.priority ?? 50,
-        source: opts.source || "direct",
-        headers: opts.headers || null,
-        referrer: opts.referrer || originalURL || "",
-        isPublisherDirect: Boolean(opts.isPublisherDirect),
-      });
-    };
-
-    // 1) Wiley official TDM API (zero Cloudflare, uses campus IP + free personal token)
-    if (doi && wileyToken && (publisher === "Wiley" || WILEY_DOI_PREFIX_RE.test(doi))) {
-      add(`https://api.wiley.com/onlinelibrary/tdm/v1/articles/${encodeURIComponent(doi)}`, {
-        priority: 100,
-        source: "wiley-tdm",
-        headers: {
-          "Wiley-TDM-Client-Token": wileyToken,
-          Accept: "application/pdf",
-        },
-      });
-    }
-
-    // 2) arXiv direct PDF (zero Cloudflare)
-    const arxivID = extractArxivID(doi, originalURL);
-    if (arxivID) {
-      add(`https://arxiv.org/pdf/${arxivID}.pdf`, {
-        priority: 95,
-        source: "arxiv",
-      });
-    }
-
-    // 3) Parallel metadata lookup: EuropePMC + OpenAlex + Unpaywall (only when user email is configured)
-    if (doi && !doi.startsWith("10.9999/") && !arxivID) {
-      const encDoi = encodeURIComponent(doi);
-      const unpaywallEmail = getUnpaywallEmail();
-      const [epmcRes, oaRes, upwRes] = await Promise.allSettled([
-        httpJSONQuiet(
-          `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(`DOI:"${doi}"`)}&format=json&resultType=core&pageSize=3`,
-          7000
-        ),
-        httpJSONQuiet(
-          `https://api.openalex.org/works/https://doi.org/${encDoi}?select=id,doi,open_access,best_oa_location,locations`,
-          7000
-        ),
-        unpaywallEmail
-          ? httpJSONQuiet(`https://api.unpaywall.org/v2/${encDoi}?email=${encodeURIComponent(unpaywallEmail)}`, 7000)
-          : Promise.resolve(null),
-      ]);
-
-      // EuropePMC / PMC OA (require exact DOI match to avoid attaching an unrelated paper)
-      if (epmcRes.status === "fulfilled" && epmcRes.value) {
-        const rows = epmcRes.value?.resultList?.result || [];
-        const match = rows.find((r) => String(r.doi || "").toLowerCase() === doi.toLowerCase());
-        if (match?.pmcid && (match.isOpenAccess === "Y" || match.inPMC === "Y")) {
-          add(`https://europepmc.org/backend/ptpmcrender.fcgi?accid=${encodeURIComponent(match.pmcid)}&blobtype=pdf`, {
-            priority: 92,
-            source: "europepmc-pdf",
-          });
-        }
-        const ftUrls = match?.fullTextUrlList?.fullTextUrl || [];
-        for (const u of ftUrls) {
-          if (String(u?.documentStyle || "").toLowerCase() === "pdf" && u?.url) {
-            add(u.url, {
-              priority: isOpenRepoURL(u.url) ? 90 : 68,
-              source: "europepmc-link",
-              isPublisherDirect: !isOpenRepoURL(u.url),
-            });
-          }
-        }
-      }
-
-      // OpenAlex OA locations (repositories prioritized above Cloudflare publisher URLs)
-      if (oaRes.status === "fulfilled" && oaRes.value) {
-        const work = oaRes.value;
-        const locs = [];
-        if (work.best_oa_location) locs.push(work.best_oa_location);
-        if (Array.isArray(work.locations)) locs.push(...work.locations);
-        for (const loc of locs) {
-          const pdfUrl = loc?.pdf_url;
-          if (!pdfUrl) continue;
-          const repo = loc?.source?.type === "repository" || isOpenRepoURL(pdfUrl);
-          add(pdfUrl, {
-            priority: repo ? 86 : 66,
-            source: repo ? "openalex-repo" : "openalex-pub",
-            isPublisherDirect: !repo,
-          });
-        }
-        if (work?.open_access?.oa_url && /\.pdf(?:[?#]|$)|\/pdf(?:direct)?\//i.test(work.open_access.oa_url)) {
-          const repo = isOpenRepoURL(work.open_access.oa_url);
-          add(work.open_access.oa_url, {
-            priority: repo ? 85 : 64,
-            source: "openalex-oa",
-            isPublisherDirect: !repo,
-          });
-        }
-      }
-
-      // Unpaywall OA locations
-      if (upwRes.status === "fulfilled" && upwRes.value) {
-        const upw = upwRes.value;
-        const locs = [];
-        if (upw.best_oa_location) locs.push(upw.best_oa_location);
-        if (Array.isArray(upw.oa_locations)) locs.push(...upw.oa_locations);
-        for (const loc of locs) {
-          const pdfUrl = loc?.url_for_pdf;
-          if (!pdfUrl) continue;
-          const repo = loc?.host_type === "repository" || isOpenRepoURL(pdfUrl);
-          add(pdfUrl, {
-            priority: repo ? 87 : 67,
-            source: repo ? "unpaywall-repo" : "unpaywall-pub",
-            isPublisherDirect: !repo,
-          });
-        }
-      }
-
-      // Semantic Scholar OA fallback only if no zero-Cloudflare repository hit yet
-      if (!list.some((c) => c.priority >= 85)) {
-        const s2 = await httpJSONQuiet(
-          `https://api.semanticscholar.org/graph/v1/paper/DOI:${encDoi}?fields=openAccessPdf`,
-          6000
-        );
-        const s2Pdf = s2?.openAccessPdf?.url;
-        if (s2Pdf) {
-          const repo = isOpenRepoURL(s2Pdf);
-          add(s2Pdf, {
-            priority: repo ? 84 : 62,
-            source: "semanticscholar",
-            isPublisherDirect: !repo,
-          });
-        }
-      }
-    }
-
-    // 4) Deterministic publisher direct PDF endpoints
-    if (doi && !doi.startsWith("10.9999/")) {
-      if (publisher === "Wiley" || WILEY_DOI_PREFIX_RE.test(doi)) {
-        add(`https://onlinelibrary.wiley.com/doi/pdfdirect/${doi}`, {
-          priority: 60,
-          source: "wiley-direct",
-          isPublisherDirect: true,
-        });
-      } else if (publisher === "ChemRxiv") {
-        add(`https://chemrxiv.org/doi/pdf/${doi}`, {
-          priority: 60,
-          source: "chemrxiv-direct",
-          isPublisherDirect: true,
-        });
-      } else if (publisher === "Nature/Springer") {
-        const artMatch = (originalURL || "").match(/(https?:\/\/(?:www\.)?nature\.com\/articles\/[A-Za-z0-9._-]+)/i);
-        if (artMatch?.[1]) {
-          add(`${artMatch[1]}.pdf`, { priority: 82, source: "nature-direct" });
-        } else if (/^10\.1038\//i.test(doi)) {
-          const suffix = doi.replace(/^10\.1038\//i, "");
-          add(`https://www.nature.com/articles/${suffix}.pdf`, { priority: 80, source: "nature-doi" });
-        } else if (/^10\.(?:1007|1186)\//i.test(doi) || /link\.springer\.com/i.test(originalURL)) {
-          add(`https://link.springer.com/content/pdf/${doi}.pdf`, { priority: 82, source: "springer-direct" });
-        }
-      } else if (publisher === "Science/AAAS") {
-        add(`https://www.science.org/doi/pdf/${doi}?download=true`, {
-          priority: 60,
-          source: "science-direct",
-          isPublisherDirect: true,
-        });
-      } else if (publisher === "ACS") {
-        add(`https://pubs.acs.org/doi/pdf/${doi}`, {
-          priority: 58,
-          source: "acs-direct",
-          isPublisherDirect: true,
-        });
-      } else if (publisher === "bioRxiv/medRxiv" && originalURL) {
-        const cleanBase = originalURL.replace(/[?#].*$/, "").replace(/\.full(?:\.pdf)?$/i, "").replace(/\/+$/, "");
-        if (/biorxiv\.org|medrxiv\.org/i.test(cleanBase)) {
-          add(`${cleanBase}.full.pdf`, { priority: 84, source: "biorxiv-direct" });
-        }
-      }
-    }
-
-    list.sort((a, b) => (b.priority || 0) - (a.priority || 0));
-    return list;
-  }
-
-  async function tryDownloadFulltextCandidateDirect(parentItem, candidate, existing) {
-    let bin;
-    try {
-      bin = await httpBinary(
-        candidate.url,
-        candidate.referrer || parentItem.getField("url") || "",
-        candidate.headers || null,
-        candidate.source === "wiley-tdm" ? 30000 : 18000
-      );
-    } catch (err) {
-      const status = err?.status || err?.responseStatus || 0;
-      const authBlocked = status === 401 || status === 403 || status === 407 || status === 429 || status === 503;
-      return {
-        success: false,
-        authBlocked,
-        networkError: status === 0,
-        status,
-        error: String(err?.message || err),
-      };
-    }
-
-    if (bin.status === 404 || bin.status === 410) {
-      return { success: false, authBlocked: false, status: bin.status };
-    }
-    if (hasPDFMagic(bin.bytes)) {
-      const dispName = parseFilenameFromDisposition(bin.contentDisposition);
-      const fn = dispName || filenameFromURL(bin.finalURL || candidate.url, "article.pdf");
-      try {
-        const saved = await saveBytesAndAttachMainPDF(parentItem, bin.bytes, fn, candidate.url, existing);
+  function tryDownloadFulltextCandidateDirect(parentItem, candidate, existing, browser) {
+    return engine.download(candidate, {
+      browser, referrer: candidate.referrer || parentItem.getField("url"),
+      async save({ bytes, name }) {
+        const saved = await saveBytesAndAttachMainPDF(parentItem, bytes, name, candidate.url, existing);
         if (saved.success) saved.source = candidate.source;
         return saved;
-      } catch (err) {
-        Zotero.logError(err);
-        return {
-          success: false,
-          authBlocked: false,
-          saveError: true,
-          error: String(err?.message || err),
-        };
-      }
-    }
-    const previewText = new TextDecoder("utf-8", { fatal: false }).decode(bin.bytes.slice(0, 16384));
-    const challenged =
-      bin.status === 401 ||
-      bin.status === 403 ||
-      bin.status === 407 ||
-      bin.status === 429 ||
-      bin.status === 503 ||
-      (bin.status === 200 && bin.contentType.includes("html")) ||
-      isChallengeText("", previewText) ||
-      LOGIN_GATE_RE.test(previewText);
-    return {
-      success: false,
-      authBlocked: challenged,
-      status: bin.status,
-      finalURL: bin.finalURL || candidate.url,
-    };
-  }
-
-  function extractFulltextURLsFromHTML(doc, rawHTML, baseURL, publisher, doi, domLinks = []) {
-    const found = [];
-    const seen = new Set();
-    const push = (rawURL, priority = 60, source = "dom") => {
-      let u = cleanURL(rawURL, baseURL);
-      if (!u) return;
-      u = u.replace(/#.*$/, "");
-      if (SI_URL_RE.test(u) || NON_DOC_EXT_RE.test(u)) return;
-      // Rewrite Wiley /doi/epdf/ viewer links to direct /doi/pdfdirect/ download links
-      if (/wiley\.com\/doi\/epdf\//i.test(u)) {
-        u = u.replace(/\/doi\/epdf\//i, "/doi/pdfdirect/");
-      }
-      if (seen.has(u)) return;
-      seen.add(u);
-      found.push({ url: u, priority, source, referrer: baseURL });
-    };
-
-    if (doc) {
-      for (const meta of doc.querySelectorAll('meta[name="citation_pdf_url"], meta[name="wkhealth_pdf_url"]')) {
-        const c = meta.getAttribute("content");
-        if (c) push(c, 98, "meta-citation-pdf");
-      }
-      for (const lnk of doc.querySelectorAll('link[rel="alternate"][type="application/pdf"]')) {
-        const h = lnk.getAttribute("href");
-        if (h) push(h, 95, "link-alternate-pdf");
-      }
-      const selectors = [
-        'a[href*="/doi/pdfdirect/"]',
-        'a[href*="/doi/pdf/"]',
-        'a[href*="/doi/epdf/"]',
-        'a[href*="/content/pdf/"]',
-        'a[href*="/articlepdf/"]',
-        'a[href*="/pdfft"]',
-        'a[data-test="pdf-link"]',
-        'a[title*="Download PDF" i]',
-        'a[aria-label*="Download PDF" i]',
-        'a[href$=".pdf"]',
-      ];
-      for (const sel of selectors) {
-        let nodes = [];
-        try {
-          nodes = doc.querySelectorAll(sel);
-        } catch (_) {
-          continue;
-        }
-        for (const n of nodes) {
-          const href = n.getAttribute("href") || n.href || "";
-          const ctx = `${n.textContent || ""} ${n.getAttribute("title") || ""} ${n.getAttribute("aria-label") || ""}`;
-          if (SI_TEXT_RE.test(ctx) || SI_URL_RE.test(href)) continue;
-          push(href, 85, `sel:${sel}`);
-        }
-      }
-    }
-
-    for (const item of domLinks || []) {
-      const u = item.url || "";
-      const ctx = `${item.label || ""} ${item.context || ""}`;
-      if (SI_TEXT_RE.test(ctx) || SI_URL_RE.test(u)) continue;
-      if (
-        /\/doi\/pdfdirect\/|\/doi\/pdf\/|\/doi\/epdf\/|\/pdfft\b|\/articlepdf\/|\/content\/pdf\/|\.pdf(?:[?#]|$)/i.test(u) ||
-        /\b(?:download\s+pdf|full[\s-]*text\s+pdf|view\s+pdf)\b/i.test(ctx)
-      ) {
-        push(u, 80, "live-dom-ft");
-      }
-    }
-
-    if (rawHTML) {
-      const norm = normalizeEscapes(stripLargeDataURIs(rawHTML));
-      const pats = [
-        /citation_pdf_url["']\s+content=["']([^"']+)["']/gi,
-        /https?:\/\/[^\s"'<>()]{1,350}?(?:\/doi\/pdfdirect\/[^\s"'<>()]{3,160}|\/doi\/pdf\/[^\s"'<>()]{3,160}|\/articlepdf\/[^\s"'<>()]{3,160}|\/content\/pdf\/10\.[^\s"'<>()]{3,160}\.pdf)/gi,
-      ];
-      for (const pat of pats) {
-        let m;
-        while ((m = pat.exec(norm))) {
-          push(m[1] || m[0], 72, "raw-html-ft");
-        }
-      }
-    }
-
-    if (doi) {
-      if (publisher === "Wiley" || WILEY_DOI_PREFIX_RE.test(doi)) {
-        push(`https://onlinelibrary.wiley.com/doi/pdfdirect/${doi}`, 75, "wiley-constructed-ft");
-      } else if (publisher === "ChemRxiv") {
-        push(`https://chemrxiv.org/doi/pdf/${doi}`, 75, "chemrxiv-constructed-ft");
-      }
-    }
-
-    found.sort((a, b) => (b.priority || 0) - (a.priority || 0));
-    return found;
+      },
+    });
   }
 
   async function openFulltextInteractiveAuthDialog(parentItem, context) {
-    if (shuttingDown || !Zotero.SIDownloader) {
+    if (engine.stopped || !Zotero.SIDownloader) {
       return { downloaded: 0, names: [], stopBatch: true };
     }
     const win = Zotero.getMainWindow();
@@ -2854,40 +1407,8 @@
         },
 
         async fetchCandidateViaAuthBrowser(browser, candidate, pageURL) {
-          try {
-            if (browser?.contentWindow) {
-              const xhrRes = await new Promise((resXhr) => {
-                const xhr = new XMLHttpRequest();
-                xhr.open("GET", candidate.url, true);
-                xhr.withCredentials = true;
-                xhr.responseType = "arraybuffer";
-                xhr.timeout = 18000;
-                xhr.setRequestHeader("Accept", "application/pdf,application/octet-stream,*/*;q=0.8");
-                xhr.onload = () => {
-                  resXhr({
-                    ok: xhr.status >= 200 && xhr.status < 300,
-                    status: xhr.status,
-                    finalUrl: xhr.responseURL || candidate.url,
-                    contentDisposition: xhr.getResponseHeader("Content-Disposition") || "",
-                    bytes: xhr.response ? new Uint8Array(xhr.response) : new Uint8Array(0),
-                  });
-                };
-                xhr.onerror = () => resXhr({ ok: false });
-                xhr.ontimeout = () => resXhr({ ok: false });
-                xhr.send();
-              });
-              if (xhrRes?.bytes && hasPDFMagic(xhrRes.bytes)) {
-                const fn = parseFilenameFromDisposition(xhrRes.contentDisposition) || filenameFromURL(xhrRes.finalUrl || candidate.url, "article.pdf");
-                return await saveBytesAndAttachMainPDF(parentItem, xhrRes.bytes, fn, candidate.url, existing);
-              }
-            }
-          } catch (_) {}
-
-          return await tryDownloadFulltextCandidateDirect(
-            parentItem,
-            { ...candidate, referrer: pageURL || candidate.referrer },
-            existing
-          );
+          const request = { ...candidate, referrer: pageURL || candidate.referrer };
+          return tryDownloadFulltextCandidateDirect(parentItem, request, existing, browser);
         },
 
         tryQueuedCandidatesAfterAuth(browser, snap) {
@@ -2983,7 +1504,7 @@
         resolve({
           downloaded: downloadedNames.length,
           names: downloadedNames,
-          stopBatch: Boolean(session.stopBatchRequested || shuttingDown),
+          stopBatch: Boolean(session.stopBatchRequested || engine.stopped),
         });
       };
 
@@ -3344,7 +1865,6 @@
     _readerToolbarListener: null,
 
     async onStartup() {
-      shuttingDown = false;
       await Promise.all([Zotero.initializationPromise, Zotero.unlockPromise, Zotero.uiReadyPromise]);
 
       for (const host of PLAIN_UA_HOSTS) {
@@ -3378,8 +1898,7 @@
     },
 
     async onShutdown() {
-      shuttingDown = true;
-      cancelActiveRequests();
+      engine.stop();
 
       for (const id of this.registeredMenuIDs) {
         try {
@@ -3793,7 +2312,7 @@
 
         // Pass 1: Silent automatic fetch across ALL missing items (never interrupts user mid-batch)
         for (const item of missingItems) {
-          if (shuttingDown) break;
+          if (engine.stopped) break;
           const r = await processFulltextForParentItem(item, {
             allowInteractive: false,
             forceRedownload: Boolean(options.forceRedownload),
@@ -3813,9 +2332,9 @@
 
         // Pass 2: Interactive auth stream-capture ONLY for blocked items (if interactive allowed)
         let remainingNeedsAuth = [];
-        if (!shuttingDown && options.allowInteractive !== false && needsAuth.length > 0) {
+        if (!engine.stopped && options.allowInteractive !== false && needsAuth.length > 0) {
           for (let i = 0; i < needsAuth.length; i++) {
-            if (shuttingDown) break;
+            if (engine.stopped) break;
             const { item, probe } = needsAuth[i];
             const r = await processFulltextForParentItem(item, {
               allowInteractive: true,
@@ -3830,7 +2349,7 @@
             } else {
               remainingNeedsAuth.push(probe);
             }
-            if (r.stopBatch || shuttingDown) {
+            if (r.stopBatch || engine.stopped) {
               for (let j = i + 1; j < needsAuth.length; j++) {
                 remainingNeedsAuth.push(needsAuth[j].probe);
                 results.push({ ...needsAuth[j].probe, status: "skipped_batch" });
@@ -3950,7 +2469,7 @@
         );
 
         for (const item of targets) {
-          if (shuttingDown) break;
+          if (engine.stopped) break;
           const res = await processParentItem(item, options);
           if (res?.message) summaries.push(res.message);
           totalDownloaded += res?.downloaded || 0;
@@ -4006,6 +2525,8 @@
       saveBytesAndAttachPDF,
       saveWordFallbackOrPDF,
       extractPDFsFromZipBytes,
+      tryDownloadCandidateDirect,
+      tryDownloadFulltextCandidateDirect,
       probeElsevierComponents,
       processParentItem,
       resolveTargetParentItems,
